@@ -91,9 +91,9 @@ type permanentError struct {
 	err error
 }
 
-func (p permanentError) Error() string        { return p.err.Error() }
-func (p permanentError) Unwrap() error        { return p.err }
-func (p permanentError) NonRetryable() bool   { return true }
+func (p permanentError) Error() string      { return p.err.Error() }
+func (p permanentError) Unwrap() error      { return p.err }
+func (p permanentError) NonRetryable() bool { return true }
 
 // Permanent marque une erreur comme non-retryable pour retry.Do.
 func Permanent(err error) error {
@@ -222,4 +222,3 @@ func CheckConnectivity() bool {
 	}
 	return false
 }
-

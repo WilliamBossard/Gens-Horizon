@@ -70,4 +70,3 @@ func isHorizonProcess(pid int) bool {
 	}
 	return false
 }
-

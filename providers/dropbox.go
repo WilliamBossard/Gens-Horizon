@@ -110,9 +110,9 @@ func (d *DropboxProvider) refreshTokenIfStale(failedToken string) (string, error
 
 	if d.tokenData.AccessToken != "" && d.tokenData.AccessToken != failedToken {
 		if d.tokenData.AccessToken == "" && d.tokenData.RefreshToken == "" {
-		return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
-	}
-	return d.tokenData.AccessToken, nil
+			return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
+		}
+		return d.tokenData.AccessToken, nil
 	}
 	if d.tokenData.RefreshToken == "" {
 		return "", errors.New("dropbox: aucun refresh_token disponible")

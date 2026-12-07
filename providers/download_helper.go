@@ -395,12 +395,12 @@ func downloadMultiRangeWithContext(
 				if n > 0 {
 					if currentOffset+int64(n) > c.end+1 {
 						_ = bodyReader.Close()
-			dlBuf128Pool.Put(bufPtr)
+						dlBuf128Pool.Put(bufPtr)
 						return fmt.Errorf("chunk %d overflow: serveur a renvoyé plus d'octets que la plage [%d..%d]", c.id, c.start, c.end)
 					}
 					if _, wErr := out.WriteAt(buf[:n], currentOffset); wErr != nil {
 						_ = bodyReader.Close()
-			dlBuf128Pool.Put(bufPtr)
+						dlBuf128Pool.Put(bufPtr)
 						return fmt.Errorf("chunk %d write error: %w", c.id, wErr)
 					}
 					currentOffset += int64(n)

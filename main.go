@@ -167,4 +167,3 @@ func containsCommand(args []string, flags ...string) bool {
 	}
 	return false
 }
-

@@ -939,4 +939,3 @@ func ApplyDelta(deltaZipPath string, targetFolder string, onProgress func(pct in
 
 	return extractZipEntriesParallel(cleanTarget, filesToExtract, onProgress)
 }
-

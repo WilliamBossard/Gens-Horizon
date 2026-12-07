@@ -150,4 +150,3 @@ func TestCloudIndexCacheLifecycle(t *testing.T) {
 		t.Errorf("expected cleaned cache with 1 newest entry new-2, got ok=%v files=%+v", okCleaned, cleaned)
 	}
 }
-

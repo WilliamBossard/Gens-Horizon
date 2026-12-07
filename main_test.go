@@ -23,4 +23,3 @@ func TestContainsCommand(t *testing.T) {
 		t.Errorf("expected bare command 'delete' at args[0] to match")
 	}
 }
-

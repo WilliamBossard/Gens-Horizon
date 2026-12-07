@@ -42,7 +42,6 @@ func TestFromSettingsZeroMeansNoRetry(t *testing.T) {
 	}
 }
 
-
 func TestIsRetryableNonTransient(t *testing.T) {
 	if IsRetryable(context.Canceled) {
 		t.Fatalf("context.Canceled should not be retryable")

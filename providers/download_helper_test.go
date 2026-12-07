@@ -110,10 +110,10 @@ func TestDownloadMultiRangeFallbackToSingleStream(t *testing.T) {
 }
 
 type chunkedSlowReader struct {
-	chunks [][]byte
-	idx    int
-	delay  time.Duration
-	closed atomic.Bool
+	chunks  [][]byte
+	idx     int
+	delay   time.Duration
+	closed  atomic.Bool
 	unblock chan struct{}
 }
 

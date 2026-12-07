@@ -897,4 +897,3 @@ func (g *GoogleProvider) GetFileModifiedTime(ctx context.Context, fileID string)
 	}
 	return time.Parse(time.RFC3339, res.ModifiedTime)
 }
-

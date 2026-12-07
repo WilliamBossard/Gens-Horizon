@@ -125,4 +125,3 @@ func TestLoadSettingsPreservesDefaultsOnPartialJSON(t *testing.T) {
 		t.Errorf("expected defaults to be preserved for omitted fields, got %+v", got)
 	}
 }
-

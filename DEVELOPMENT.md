@@ -68,7 +68,7 @@ The application follows NIST recommendations and applies "Defense in Depth":
    - Mechanism: The `horizon.lock` file contains the PID of the master process. Creation is atomic (`O_CREATE | O_EXCL`) combined with OS-level file locking (`flock_windows.go` / `flock_other.go`).
    - **Heartbeat**: The lock timestamp is updated every 5 seconds (`os.Chtimes`) to distinguish active processes from zombie processes.
    - **Coupling with the Launcher**: Gens-Launcher (`src-tauri/src/horizon/runner.rs`) runs Horizon commands sequentially and checks `horizon.lock` / process lifecycle to prevent concurrent cloud operations.
-   - "Stale Lock": A lock is considered stale if the PID process is no longer running or if the heartbeat is older than 30 seconds.
+   - "Stale Lock": A lock is considered stale if the PID process is no longer running (or is no longer a Horizon process) or if the heartbeat is older than 10 minutes.
 
 3. **CI/CD & Secret Injection**:
    OAuth credentials (Client ID / Secret) are not hardcoded. In CI/CD (`.github/workflows/release.yml`), they are injected at compile time via `-ldflags`. In local development, `config.json` (modeled after `config.example.json`) or environment variables can be used.

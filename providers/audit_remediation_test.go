@@ -58,7 +58,13 @@ func TestBaseContextCancelsProviderRequest(t *testing.T) {
 		errCh <- reqErr
 	}()
 
-	<-started
+	select {
+	case <-started:
+	case reqErr := <-errCh:
+		t.Fatalf("request failed before reaching server: %v", reqErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for request to reach test server")
+	}
 	cancel()
 
 	select {

@@ -239,4 +239,3 @@ func PruneOldRollbacks(instDir string, keepPerInstance int) int {
 	}
 	return removed
 }
-

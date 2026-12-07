@@ -166,4 +166,3 @@ func doUploadWithIdleTimeoutWithContext(parentCtx context.Context, client *http.
 	}
 	return resp, cleanup, nil
 }
-

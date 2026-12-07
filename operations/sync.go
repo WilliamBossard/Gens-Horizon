@@ -899,4 +899,3 @@ func hasFlag(args []string, flag string) bool {
 	}
 	return false
 }
-

@@ -106,4 +106,3 @@ func GetProvider(settings config.Settings) (Provider, error) {
 		return nil, fmt.Errorf("fournisseur non reconnu : '%s'", name)
 	}
 }
-

@@ -790,7 +790,10 @@ func TestProvidersReturnTypedHTTPErrorOnNon2xx(t *testing.T) {
 		},
 	}
 	for name, err := range map[string]error{
-		"google.UploadJSON":          func() error { _, e := g.UploadJSON(context.Background(), "a.json", map[string]string{"k": "v"}, ""); return e }(),
+		"google.UploadJSON": func() error {
+			_, e := g.UploadJSON(context.Background(), "a.json", map[string]string{"k": "v"}, "")
+			return e
+		}(),
 		"google.DeleteFile":          g.DeleteFile(context.Background(), "id-1"),
 		"google.RenameFile":          func() error { _, e := g.RenameFile(context.Background(), "id-1", "new.zip", ""); return e }(),
 		"google.GetQuota":            func() error { _, _, e := g.GetQuota(context.Background()); return e }(),
@@ -812,7 +815,10 @@ func TestProvidersReturnTypedHTTPErrorOnNon2xx(t *testing.T) {
 		},
 	}
 	for name, err := range map[string]error{
-		"onedrive.UploadJSON":          func() error { _, e := o.UploadJSON(context.Background(), "a.json", map[string]string{"k": "v"}, ""); return e }(),
+		"onedrive.UploadJSON": func() error {
+			_, e := o.UploadJSON(context.Background(), "a.json", map[string]string{"k": "v"}, "")
+			return e
+		}(),
 		"onedrive.DeleteFile":          o.DeleteFile(context.Background(), "id-1"),
 		"onedrive.RenameFile":          func() error { _, e := o.RenameFile(context.Background(), "id-1", "new.zip", ""); return e }(),
 		"onedrive.GetQuota":            func() error { _, _, e := o.GetQuota(context.Background()); return e }(),
@@ -824,7 +830,6 @@ func TestProvidersReturnTypedHTTPErrorOnNon2xx(t *testing.T) {
 		}
 	}
 }
-
 
 func TestOneDriveRenameFileConflictBackupAndRestore(t *testing.T) {
 	var calls []string

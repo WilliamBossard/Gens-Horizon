@@ -40,15 +40,28 @@ jobs:
           go-version-file: 'go.mod'
           check-latest: true
 
+      - name: Check Go Formatting (gofmt)
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Go Vet
         run: go vet ./...
+
+      - name: Build Binary
+        run: go build -ldflags="-s -w" ./...
 
       - name: Vulnerability Check (govulncheck)
         if: runner.os == 'Linux'
         run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
-      - name: Run Tests with Race Detector (Linux)
-        if: runner.os == 'Linux'
+      - name: Run Tests with Race Detector (Linux / macOS)
+        if: runner.os != 'Windows'
         run: go test -race -count=1 -v ./...
 
       - name: Run Tests (Windows)

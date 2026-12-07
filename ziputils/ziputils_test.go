@@ -248,7 +248,3 @@ func TestApplyDeltaReplacesSoleFileInNestedDirWithoutPruningTargetDir(t *testing
 		t.Fatalf("expected new file content 'new-dll', got %q (err=%v)", string(got), err)
 	}
 }
-
-
-
-

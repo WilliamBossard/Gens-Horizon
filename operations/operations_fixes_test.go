@@ -521,8 +521,8 @@ func TestHandleCloudListCachesEmptyIconMetadata(t *testing.T) {
 
 	p := &stubMetaListProvider{}
 	cloudIndex := map[string]providers.CloudFile{
-		"GensHorizon_Backup_NoIconPack.zip":       {ID: "b1", Name: "GensHorizon_Backup_NoIconPack.zip", Size: 100, ModifiedTime: modTime},
-		"GensHorizon_Meta_NoIconPack.json":        {ID: "m1", Name: "GensHorizon_Meta_NoIconPack.json", Size: 40, ModifiedTime: modTime},
+		"GensHorizon_Backup_NoIconPack.zip": {ID: "b1", Name: "GensHorizon_Backup_NoIconPack.zip", Size: 100, ModifiedTime: modTime},
+		"GensHorizon_Meta_NoIconPack.json":  {ID: "m1", Name: "GensHorizon_Meta_NoIconPack.json", Size: 40, ModifiedTime: modTime},
 	}
 
 	handleCloudList(cloudIndex, p)
@@ -556,4 +556,3 @@ func TestParseTargetInstanceSkipsProviderFlagValueAndCleanSubcommands(t *testing
 		t.Fatalf("expected ExplicitPack, got %q", got)
 	}
 }
-

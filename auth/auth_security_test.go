@@ -45,4 +45,3 @@ func TestDecryptRejectsMalformedIVWithoutPanic(t *testing.T) {
 		t.Errorf("Decrypt should fail on non-aligned CBC ciphertext")
 	}
 }
-

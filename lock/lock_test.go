@@ -146,4 +146,3 @@ func TestAcquireLockConcurrentExclusion(t *testing.T) {
 		t.Fatalf("expected exactly 1 concurrent goroutine to acquire lock, got %d", got)
 	}
 }
-

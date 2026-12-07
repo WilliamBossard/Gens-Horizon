@@ -224,5 +224,3 @@ func TestPruneOldRollbacks(t *testing.T) {
 		}
 	}
 }
-
-

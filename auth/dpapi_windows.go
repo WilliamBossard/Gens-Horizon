@@ -10,11 +10,11 @@ import (
 )
 
 var (
-	modCrypt32          = syscall.NewLazyDLL("crypt32.dll")
-	modKernel32         = syscall.NewLazyDLL("kernel32.dll")
-	procCryptProtect    = modCrypt32.NewProc("CryptProtectData")
-	procCryptUnprotect  = modCrypt32.NewProc("CryptUnprotectData")
-	procLocalFree       = modKernel32.NewProc("LocalFree")
+	modCrypt32         = syscall.NewLazyDLL("crypt32.dll")
+	modKernel32        = syscall.NewLazyDLL("kernel32.dll")
+	procCryptProtect   = modCrypt32.NewProc("CryptProtectData")
+	procCryptUnprotect = modCrypt32.NewProc("CryptUnprotectData")
+	procLocalFree      = modKernel32.NewProc("LocalFree")
 )
 
 type dataBlob struct {

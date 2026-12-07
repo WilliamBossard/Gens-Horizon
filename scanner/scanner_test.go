@@ -217,4 +217,3 @@ func TestGenerateManifestVerifyAllRecomputesHashes(t *testing.T) {
 		t.Fatalf("expected verifyAll=true to recompute real SHA-256 hash, got %q", verifiedM["config.txt"].Hash)
 	}
 }
-

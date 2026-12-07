@@ -261,4 +261,3 @@ func TestGetSecureTokenReturnsErrTokenCorruptedOnMalformedCiphertext(t *testing.
 		t.Fatalf("expected ErrTokenCorrupted on malformed ciphertext, got: %v", err)
 	}
 }
-

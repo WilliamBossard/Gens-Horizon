@@ -141,4 +141,3 @@ func GetProviderConfig(providerName string, dataDir string) (ProviderConfig, err
 
 	return ProviderConfig{}, fmt.Errorf("configuration OAuth2 manquante pour le provider '%s'", providerName)
 }
-

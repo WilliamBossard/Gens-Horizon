@@ -119,7 +119,6 @@ func TestIsRealPathStrictlyUnderRejectsSymlink(t *testing.T) {
 	}
 }
 
-
 func TestIsValidImageDataURISvgHardening(t *testing.T) {
 	safeSvg := "data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Ccircle%20r%3D%2210%22%2F%3E%3C%2Fsvg%3E"
 	if !isValidImageDataURI(safeSvg) {

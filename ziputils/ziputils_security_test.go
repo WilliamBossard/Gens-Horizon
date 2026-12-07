@@ -348,7 +348,6 @@ func TestCreateFullZipWithHintMatchesCreateFullZip(t *testing.T) {
 	}
 }
 
-
 func TestApplyDeltaFailsOnCorruptedDeltaJSON(t *testing.T) {
 	tmp := t.TempDir()
 	zipPath := filepath.Join(tmp, "bad_delta.zip")
