@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WilliamBossard/Gens-Horizon/ipc"
@@ -83,45 +85,58 @@ func CleanWithContext(ctx context.Context, args []string) {
 		return
 	}
 
-	// Mode APPLY : suppression effective des fichiers avec retry et comptage exact
-	var deletedCount int
-	var deletedBytes int64
-	var failedCount int
-	for _, item := range itemsToClean {
+	// Mode APPLY : suppression parallèle (concurrence max: 4) avec retry et comptage exact
+	var deletedCount atomic.Int64
+	var deletedBytes atomic.Int64
+	var failedCount atomic.Int64
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 4)
+	for idx := range itemsToClean {
 		if ctx.Err() != nil {
-			ipc.Logf("[clean] Nettoyage interrompu par arrêt gracieux : %d/%d supprimé(s).", deletedCount, len(itemsToClean))
+			ipc.Logf("[clean] Nettoyage interrompu par arrêt gracieux : %d/%d supprimé(s).", deletedCount.Load(), len(itemsToClean))
 			break
 		}
-		delOpts := retryOpts
-		delOpts.Label = "clean(" + item.Name + ")"
-		delErr := retry.Do(ctx, delOpts, func() error {
-			err := p.DeleteFile(ctx, item.ID)
-			if errors.Is(err, providers.ErrNotFound) {
-				return nil
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int) {
+			it := itemsToClean[i]
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
 			}
-			return err
-		})
-		if delErr == nil {
-			deletedCount++
-			deletedBytes += item.Size
-		} else {
-			failedCount++
-			ipc.Logf("[clean] Échec suppression fichier %s (%s) : %v", item.Name, item.ID, delErr)
-		}
+			delOpts := retryOpts
+			delOpts.Label = "clean(" + it.Name + ")"
+			delErr := retry.Do(ctx, delOpts, func() error {
+				err := p.DeleteFile(ctx, it.ID)
+				if errors.Is(err, providers.ErrNotFound) {
+					return nil
+				}
+				return err
+			})
+			if delErr == nil {
+				deletedCount.Add(1)
+				deletedBytes.Add(it.Size)
+			} else {
+				failedCount.Add(1)
+				ipc.Logf("[clean] Échec suppression fichier %s (%s) : %v", it.Name, it.ID, delErr)
+			}
+		}(idx)
 	}
+	wg.Wait()
 
 	providers.InvalidateCloudIndexCache()
 	PruneOldRollbacks(paths.GetInstancesFolder(), 3)
-	formattedDeleted := formatByteSize(deletedBytes)
+	formattedDeleted := formatByteSize(deletedBytes.Load())
 
 	ipc.Send(map[string]any{
 		"type":           "CLEAN_COMPLETE",
 		"items":          itemsToClean,
-		"count":          deletedCount,
-		"failedCount":    failedCount,
-		"freedBytes":     deletedBytes,
+		"count":          int(deletedCount.Load()),
+		"failedCount":    int(failedCount.Load()),
+		"freedBytes":     deletedBytes.Load(),
 		"freedFormatted": formattedDeleted,
-		"message":        fmt.Sprintf("Nettoyage terminé : %d fichier(s) supprimé(s), %s libéré(s).", deletedCount, formattedDeleted),
+		"message":        fmt.Sprintf("Nettoyage terminé : %d fichier(s) supprimé(s), %s libéré(s).", deletedCount.Load(), formattedDeleted),
 	})
 }
 
@@ -173,7 +188,8 @@ func collectCleanItems(cloudIndex map[string]providers.CloudFile) ([]CleanItem, 
 				// Comparer les horodatages serveur (ModifiedTime) pour éviter la dérive d'horloge client
 				isObsolete := false
 				if !file.ModifiedTime.IsZero() && !base.ModifiedTime.IsZero() {
-					isObsolete = file.ModifiedTime.Before(base.ModifiedTime)
+					isObsolete = file.ModifiedTime.Before(base.ModifiedTime) ||
+						(file.ModifiedTime.Equal(base.ModifiedTime) && deltaTs > 0 && deltaTs < base.ModifiedTime.UnixMilli())
 				} else {
 					isObsolete = deltaTs < base.ModifiedTime.UnixMilli()
 				}

@@ -1,12 +1,14 @@
 package scanner
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -158,6 +160,9 @@ func IsPathAllowedByProfile(relPath, profile string) bool {
 		return true
 	}
 	top := strings.ToLower(strings.SplitN(clean, "/", 2)[0])
+	if top == "instance.json" {
+		return true
+	}
 	switch profile {
 	case "WORLDS_ONLY":
 		return top == "saves"
@@ -182,12 +187,25 @@ func GenerateManifestWithOptions(targetDir string, oldManifest Manifest, verifyA
 
 // GenerateManifestWithProfile scanne targetDir en appliquant un filtre de profil sélectif optionnel.
 func GenerateManifestWithProfile(targetDir string, oldManifest Manifest, verifyAll bool, profile string) (Manifest, error) {
+	return GenerateManifestWithProfileContext(context.Background(), targetDir, oldManifest, verifyAll, profile)
+}
+
+// GenerateManifestWithProfileContext scanne targetDir avec prise en charge de l'annulation coopérative via ctx.
+func GenerateManifestWithProfileContext(ctx context.Context, targetDir string, oldManifest Manifest, verifyAll bool, profile string) (Manifest, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	manifest := make(Manifest)
-	var manifestMu sync.Mutex
 
 	var tasks []scanTask
 
 	err := filepath.WalkDir(targetDir, func(currentPath string, d os.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			if os.IsNotExist(err) {
 				return nil
@@ -263,8 +281,14 @@ func GenerateManifestWithProfile(targetDir string, oldManifest Manifest, verifyA
 		return manifest, nil
 	}
 
-	// Traitement parallèle des hashes via un pool de workers (concurrence max: 16)
-	workerCount := 16
+	// Traitement parallèle des hashes via un pool de workers adapté au CPU (4 à 16)
+	workerCount := runtime.NumCPU() * 2
+	if workerCount < 4 {
+		workerCount = 4
+	}
+	if workerCount > 16 {
+		workerCount = 16
+	}
 	if len(tasks) < workerCount {
 		workerCount = len(tasks)
 	}
@@ -289,6 +313,9 @@ func GenerateManifestWithProfile(targetDir string, oldManifest Manifest, verifyA
 				}
 			}()
 			for t := range taskChan {
+				if ctx.Err() != nil {
+					return
+				}
 				hash, err := HashFile(t.fullPath)
 				if err != nil {
 					skippedFiles.Add(1)
@@ -311,13 +338,14 @@ func GenerateManifestWithProfile(targetDir string, oldManifest Manifest, verifyA
 		}(workerMaps[i])
 	}
 	wg.Wait()
-	manifestMu.Lock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, wm := range workerMaps {
 		for k, v := range wm {
 			manifest[k] = v
 		}
 	}
-	manifestMu.Unlock()
 	if n := skippedFiles.Load(); n > 0 {
 		ipc.Logf("[scanner] AVERTISSEMENT : %d fichier(s) illisible(s) ou verrouillé(s) lors du scan.", n)
 	}

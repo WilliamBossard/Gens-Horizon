@@ -14,14 +14,14 @@ It manages file versioning via a **"Delta Sync"** (differential synchronization)
 
 - **`main.go`**: Main CLI router. Dispatches subcommands (`--sync`, `--login`, `--rollback`, `--check`, `--upload`, `--quota`). It listens on `os.Stdin` for graceful `SHUTDOWN` commands sent by `Gens-Launcher`.
 - **`ipc/`**: Encapsulates the JSON stream over `os.Stdout`. All diagnostic or debug logs are redirected to `os.Stderr` to protect the IPC JSON stream.
-- **`providers/`**: Implements the Factory pattern (`GetProvider()`). Providers (`google.go`, `dropbox.go`, `onedrive.go`) share a common Go interface for OAuth2 tokens, quotas, and upload/download.
-- **`operations/`**: High-level commands (`sync.go`, `upload.go`, `check.go`, `quota.go`, `rollback.go`, `login.go`).
-  - `upload.go` identifies modified files, creates a partial archive (Delta), and uploads it to the Cloud.
-  - `sync.go` queries the Cloud, downloads missing Deltas, and applies them chronologically locally.
-  - `cloud_ops.go` purges obsolete backup duplicates on the cloud to prevent excessive quota consumption.
-- **`scanner/`**: Local file scanner. Uses **SHA-256** hashing with worker pool concurrency (16 goroutines) and fast checks (`mtime`/`size`) to generate instance Manifests instantly without saturating disk I/O.
+- **`providers/`**: Implements the Factory pattern (`GetProvider()`). Providers (`google.go`, `dropbox.go`, `onedrive.go`) share a common Go interface for OAuth2 tokens, quotas, and upload/download, backed by `NewPooledClient` with strict `CheckRedirect` SSRF/HTTP-downgrade validation.
+- **`operations/`**: High-level commands (`sync.go`, `upload.go`, `check.go`, `quota.go`, `rollback.go`, `login.go`, `clean.go`).
+  - `upload.go` identifies modified files, computes archive SHA-256 on the fly, preserves out-of-profile entries under `SelectiveSync`, and uploads deltas/full backups to the Cloud.
+  - `sync.go` queries the Cloud, downloads missing Deltas, and applies them chronologically with cooperative `context.Context` cancellation (`ApplyDeltaContext`, `ExtractZipContext`).
+  - `clean.go` & `cloud_ops.go` purge obsolete backup duplicates in parallel (4 workers) to prevent excessive quota consumption.
+- **`scanner/`**: Local file scanner. Uses **SHA-256** hashing with adaptive CPU worker pool concurrency (4 to 16 goroutines), `context.Context` cancellation, and fast checks (`mtime`/`size`) to generate instance Manifests without saturating disk I/O.
 - **`ziputils/`**: Safe ZIP compression and extraction.
-  - Strict protection against **Path Traversal / Zip-Slip** attacks.
+  - Strict protection against **Path Traversal / Zip-Slip** and file-vs-directory conflicts in both `ExtractZipContext` and `ApplyDeltaContext`.
   - Verification of the ZIP magic signature (`0x504B0304`) and central directory before extraction.
 - **`auth/`**: Token cryptographic primitives (PBKDF2 600,000 iterations, hardware-bound machine ID, AES-256-GCM).
 - **`lock/`**: Process synchronization lock (`horizon.lock`) with 5s heartbeat and stale lock handling.

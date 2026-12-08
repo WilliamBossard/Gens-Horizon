@@ -92,7 +92,7 @@ func main() {
 	} else if containsCommand(args, "--quota", "quota") {
 		operations.QuotaWithContext(ctx, args)
 	} else if containsCommand(args, "--rollback", "rollback") {
-		operations.Rollback(args)
+		operations.RollbackWithContext(ctx, args)
 	} else if containsCommand(args, "--clean", "clean") {
 		operations.CleanWithContext(ctx, args)
 	} else if containsCommand(args, "--delete", "delete") {

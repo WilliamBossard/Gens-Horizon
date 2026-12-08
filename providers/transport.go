@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -78,11 +79,59 @@ var defaultPooledTransport = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
+func isBlockedRedirectIP(host string) bool {
+	h := strings.Trim(host, "[]")
+	if strings.EqualFold(h, "localhost") || strings.HasSuffix(strings.ToLower(h), ".localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	// CGNAT 100.64.0.0/10
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && (b[1]&0xC0) == 64 {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePooledRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("trop de redirections HTTP (%d)", len(via))
+	}
+	if req.URL == nil {
+		return fmt.Errorf("URL de redirection vide")
+	}
+	// Autoriser les tests locaux httptest uniquement si la requête initiale ciblait déjà un serveur loopback HTTP
+	if len(via) > 0 && via[0].URL != nil && via[0].URL.Scheme == "http" && isBlockedRedirectIP(via[0].URL.Hostname()) {
+		return nil
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("redirection HTTP non chiffrée bloquée (%s)", req.URL.Scheme)
+	}
+	if isBlockedRedirectIP(req.URL.Hostname()) {
+		return fmt.Errorf("redirection vers hôte privé/local bloquée (%s)", req.URL.Hostname())
+	}
+	if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
+		req.Header.Del("Authorization")
+		req.Header.Del("Cookie")
+	}
+	return nil
+}
+
 // NewPooledClient retourne un client HTTP configuré avec le transport mutualisé et le timeout spécifié.
 func NewPooledClient(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Transport: defaultPooledTransport,
-		Timeout:   timeout,
+		Transport:     defaultPooledTransport,
+		Timeout:       timeout,
+		CheckRedirect: validatePooledRedirect,
 	}
 }
 

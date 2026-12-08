@@ -608,7 +608,7 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 			}
 
 			lastErr = newProviderHTTPError("[google] échec upload chunk", putResp, respBytes)
-			if putResp.StatusCode == http.StatusNotFound || putResp.StatusCode == http.StatusGone {
+			if putResp.StatusCode == http.StatusNotFound || putResp.StatusCode == http.StatusGone || putResp.StatusCode == http.StatusUnauthorized {
 				clearUploadSession(sessKey)
 			}
 			if putResp.StatusCode >= 400 && putResp.StatusCode < 500 && putResp.StatusCode != http.StatusTooManyRequests {

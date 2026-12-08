@@ -79,7 +79,7 @@ func ScanInstances() ([]string, error) {
 			continue
 		}
 		name := entry.Name()
-		if strings.Contains(name, "_rollback_") {
+		if strings.Contains(name, "_rollback_") || strings.Contains(name, ".restore_tmp_") || strings.Contains(name, ".restore_old_") {
 			continue
 		}
 		jsonPath := filepath.Join(instDir, name, "instance.json")
@@ -144,7 +144,7 @@ func ResolveWithFallback(newPath string, legacyPaths ...string) string {
 		if data, err := os.ReadFile(lp); err == nil {
 			_ = os.MkdirAll(filepath.Dir(newPath), 0755)
 			perm := info.Mode().Perm()
-			if perm == 0 {
+			if perm == 0 || strings.HasPrefix(filepath.Clean(newPath), filepath.Clean(GetAuthDir())+string(os.PathSeparator)) {
 				perm = 0600
 			}
 			tmp := fmt.Sprintf("%s.tmp.%d.%d", newPath, os.Getpid(), time.Now().UnixNano())
@@ -299,6 +299,7 @@ func LoadSettings() config.Settings {
 	if err != nil {
 		// Écrit les paramètres par défaut de manière atomique
 		if b, err := json.MarshalIndent(defaults, "", "  "); err == nil {
+			_ = os.MkdirAll(filepath.Dir(settingsPath), 0755)
 			tmpPath := fmt.Sprintf("%s.tmp.%d", settingsPath, os.Getpid())
 			if f, fErr := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); fErr == nil {
 				_, wErr := f.Write(b)

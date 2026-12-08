@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/WilliamBossard/Gens-Horizon/ipc"
+	"github.com/WilliamBossard/Gens-Horizon/lock"
 	"github.com/WilliamBossard/Gens-Horizon/paths"
 )
 
@@ -370,46 +371,47 @@ func pkcs7Unpad(data []byte) ([]byte, error) {
 	return data[:len(data)-padLen], nil
 }
 
-// GetSecureToken lit et déchiffre le token OAuth depuis son fichier
+// GetSecureToken lit et déchiffre le token OAuth depuis son fichier sous verrou inter-processus
 func GetSecureToken(filePath string, target any) error {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return err
-	}
-	content := strings.TrimSpace(string(data))
-	if len(content) == 0 {
-		return fmt.Errorf("%w: fichier de token vide", ErrTokenCorrupted)
-	}
-
-	// Si le fichier commence par '{', c'est du JSON en clair -> migrer vers chiffré
-	if strings.HasPrefix(content, "{") {
-		if err := json.Unmarshal([]byte(content), target); err != nil {
-			return fmt.Errorf("%w: json token invalide (%v)", ErrTokenCorrupted, err)
+	return lock.WithFileLock(filePath+".lock", 3*time.Second, func() error {
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			return err
 		}
-		ipc.Logf("[Auth] Sécurisation immédiate du token en clair : %s", filePath)
-		_ = EncryptToken(filePath, target)
+		content := strings.TrimSpace(string(data))
+		if len(content) == 0 {
+			return fmt.Errorf("%w: fichier de token vide", ErrTokenCorrupted)
+		}
+
+		// Si le fichier commence par '{', c'est du JSON en clair -> migrer vers chiffré
+		if strings.HasPrefix(content, "{") {
+			if err := json.Unmarshal([]byte(content), target); err != nil {
+				return fmt.Errorf("%w: json token invalide (%v)", ErrTokenCorrupted, err)
+			}
+			ipc.Logf("[Auth] Sécurisation immédiate du token en clair : %s", filePath)
+			_ = encryptTokenUnlocked(filePath, target)
+			return nil
+		}
+
+		decrypted, needsMigration, err := Decrypt(content)
+		if err != nil {
+			return fmt.Errorf("impossible de déchiffrer le token : %w", err)
+		}
+
+		if err := json.Unmarshal([]byte(decrypted), target); err != nil {
+			return fmt.Errorf("%w: json token invalide après déchiffrement (%v)", ErrTokenCorrupted, err)
+		}
+
+		if needsMigration {
+			ipc.Logf("[Auth] Migration du token legacy CBC vers GCM : %s", filePath)
+			_ = encryptTokenUnlocked(filePath, target)
+		}
+
 		return nil
-	}
-
-	decrypted, needsMigration, err := Decrypt(content)
-	if err != nil {
-		return fmt.Errorf("impossible de déchiffrer le token : %w", err)
-	}
-
-	if err := json.Unmarshal([]byte(decrypted), target); err != nil {
-		return fmt.Errorf("%w: json token invalide après déchiffrement (%v)", ErrTokenCorrupted, err)
-	}
-
-	if needsMigration {
-		ipc.Logf("[Auth] Migration du token legacy CBC vers GCM : %s", filePath)
-		_ = EncryptToken(filePath, target)
-	}
-
-	return nil
+	})
 }
 
-// EncryptToken chiffre et écrit les données de token sur disque de façon atomique
-func EncryptToken(filePath string, tokenData any) error {
+func encryptTokenUnlocked(filePath string, tokenData any) error {
 	rawJSON, err := json.Marshal(tokenData)
 	if err != nil {
 		return err
@@ -421,6 +423,13 @@ func EncryptToken(filePath string, tokenData any) error {
 
 	// Écriture atomique via fichier temporaire
 	return writeAtomicFile(filePath, []byte(encrypted), 0600)
+}
+
+// EncryptToken chiffre et écrit les données de token sur disque de façon atomique sous verrou inter-processus
+func EncryptToken(filePath string, tokenData any) error {
+	return lock.WithFileLock(filePath+".lock", 3*time.Second, func() error {
+		return encryptTokenUnlocked(filePath, tokenData)
+	})
 }
 
 func writeAtomicFile(filePath string, data []byte, perm os.FileMode) error {

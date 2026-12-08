@@ -24,6 +24,23 @@ func getLockFilePath() string {
 	return filepath.Join(paths.GetHorizonDataDir(), "horizon.lock")
 }
 
+// WithFileLock acquiert un verrou OS exclusif sur lockPath pendant la durée de fn
+// (utilisé notamment pour sérialiser les lectures/rafraîchissements de tokens OAuth entre processus concurrents).
+func WithFileLock(lockPath string, timeout time.Duration, fn func() error) error {
+	_ = os.MkdirAll(filepath.Dir(lockPath), 0700)
+	deadline := time.Now().Add(timeout)
+	for {
+		if f, ok := acquireOSLock(lockPath); ok {
+			defer releaseOSLock(f)
+			return fn()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("délai d'attente dépassé pour le verrou %s", lockPath)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
+
 // InspectLock reports whether a lock file currently exists, whether it is stale, and the recorded PID (0 if unavailable).
 func InspectLock() (locked bool, stale bool, pid int) {
 	lockPath := getLockFilePath()
@@ -76,6 +93,7 @@ func AcquireLock() bool {
 	defer lockMu.Unlock()
 
 	lockPath := getLockFilePath()
+	_ = os.MkdirAll(filepath.Dir(lockPath), 0755)
 	osLock, ok := acquireOSLock(lockPath + ".os")
 	if !ok {
 		return false

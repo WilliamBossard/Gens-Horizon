@@ -126,3 +126,20 @@ func TestGoogleProviderListFilesRespectsCallerContext(t *testing.T) {
 		t.Fatal("expected ListFiles to fail immediately on cancelled caller context")
 	}
 }
+
+func TestOneDriveNextLinkRejectsNonGraphHost(t *testing.T) {
+	if !isAllowedOneDriveGraphURL("https://graph.microsoft.com/v1.0/me/drive/special/approot/children?$skiptoken=abc") {
+		t.Fatal("expected graph.microsoft.com pagination URL to be allowed")
+	}
+	for _, bad := range []string{
+		"http://graph.microsoft.com/v1.0/me",
+		"https://evil.sharepoint.com/v1.0/me",
+		"https://onedrive.com/v1.0/me",
+		"https://1drv.com/v1.0/me",
+		"https://attacker.example.com/steal-token",
+	} {
+		if isAllowedOneDriveGraphURL(bad) {
+			t.Fatalf("expected non-Graph pagination URL %q to be rejected", bad)
+		}
+	}
+}

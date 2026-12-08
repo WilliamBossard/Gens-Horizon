@@ -1,7 +1,10 @@
 package operations
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,19 +39,52 @@ func resolveSelectiveProfile(settings config.Settings, inst, safeInst string) st
 	return ""
 }
 
-func buildUploadArchive(tempZip string, settings config.Settings, writeStream func(io.Writer) error, writeFile func(string) error) (string, string, error) {
+type archiveCountWriter struct {
+	n int64
+}
+
+func (w *archiveCountWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+func buildUploadArchive(tempZip string, settings config.Settings, writeStream func(io.Writer) error) (string, string, string, error) {
 	if !settings.E2EEncryption {
-		if err := writeFile(tempZip); err != nil {
-			return "", "COMPRESS_FAILED", err
+		outFile, err := os.OpenFile(tempZip, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+		if err != nil {
+			return "", "", "COMPRESS_FAILED", err
 		}
-		return tempZip, "", nil
+		committed := false
+		defer func() {
+			if !committed {
+				_ = outFile.Close()
+				_ = os.Remove(tempZip)
+			}
+		}()
+
+		hasher := sha256.New()
+		var cw archiveCountWriter
+		bufWriter := bufio.NewWriterSize(io.MultiWriter(outFile, hasher, &cw), 256*1024)
+		if err := writeStream(bufWriter); err != nil {
+			return "", "", "COMPRESS_FAILED", err
+		}
+		if err := bufWriter.Flush(); err != nil {
+			return "", "", "COMPRESS_FAILED", err
+		}
+		if err := outFile.Close(); err != nil {
+			return "", "", "COMPRESS_FAILED", err
+		}
+		committed = true
+		shaHex := hex.EncodeToString(hasher.Sum(nil))
+		providers.RegisterFileSHA256(tempZip, cw.n, shaHex)
+		return tempZip, shaHex, "", nil
 	}
 	pass, err := auth.LoadE2EPassphrase()
 	if err != nil {
-		return "", "E2E_KEY_LOAD_FAILED", err
+		return "", "", "E2E_KEY_LOAD_FAILED", err
 	}
 	if pass == "" {
-		return "", "E2E_KEY_REQUIRED", errors.New("chiffrement E2E activé mais aucune clé configurée")
+		return "", "", "E2E_KEY_REQUIRED", errors.New("chiffrement E2E activé mais aucune clé configurée")
 	}
 	encPath := tempZip + ".e2e"
 	pr, pw := io.Pipe()
@@ -58,18 +94,19 @@ func buildUploadArchive(tempZip string, settings config.Settings, writeStream fu
 		_ = pw.CloseWithError(wErr)
 		zipErrCh <- wErr
 	}()
-	encErr := ziputils.EncryptStreamE2E(pr, encPath, pass)
+	shaHex, encSize, encErr := ziputils.EncryptStreamE2EWithHash(pr, encPath, pass)
 	_ = pr.CloseWithError(encErr)
 	zipErr := <-zipErrCh
 	if zipErr != nil {
 		_ = os.Remove(encPath)
-		return "", "COMPRESS_FAILED", zipErr
+		return "", "", "COMPRESS_FAILED", zipErr
 	}
 	if encErr != nil {
 		_ = os.Remove(encPath)
-		return "", "E2E_ENCRYPT_FAILED", encErr
+		return "", "", "E2E_ENCRYPT_FAILED", encErr
 	}
-	return encPath, "", nil
+	providers.RegisterFileSHA256(encPath, encSize, shaHex)
+	return encPath, shaHex, "", nil
 }
 
 func parseTargetInstance(args []string) string {
@@ -205,7 +242,7 @@ func UploadWithContext(ctx context.Context, args []string) {
 
 		// 2. Scan et génération du nouveau manifest
 		selectiveProfile := resolveSelectiveProfile(settings, inst, safeInst)
-		newManifest, err := scanner.GenerateManifestWithProfile(localInstFolder, oldLocalManifest, verifyHashes, selectiveProfile)
+		newManifest, err := scanner.GenerateManifestWithProfileContext(ctx, localInstFolder, oldLocalManifest, verifyHashes, selectiveProfile)
 		if err != nil {
 			ipc.SendError("SCAN_FAILED", err.Error(), inst)
 			continue
@@ -301,38 +338,28 @@ func UploadWithContext(ctx context.Context, args []string) {
 			}
 
 			ipc.SendProgress("COMPRESSING", 0, inst)
-			var uploadZipPath, encCode string
+			var uploadZipPath, baseArchiveSha, encCode string
 			var encErr error
 			if selectiveProfile != "" && selectiveProfile != "FULL" {
 				allFiles := make([]string, 0, len(newManifest))
 				for relPath := range newManifest {
 					allFiles = append(allFiles, relPath)
 				}
-				uploadZipPath, encCode, encErr = buildUploadArchive(
+				uploadZipPath, baseArchiveSha, encCode, encErr = buildUploadArchive(
 					tempZip,
 					settings,
 					func(w io.Writer) error {
-						return ziputils.WriteDeltaZip(localInstFolder, allFiles, nil, w, func(pct int) {
-							ipc.SendProgress("COMPRESSING", pct, inst)
-						})
-					},
-					func(p string) error {
-						return ziputils.CreateDeltaZip(localInstFolder, allFiles, nil, p, func(pct int) {
+						return ziputils.WriteDeltaZipContext(ctx, localInstFolder, allFiles, nil, w, func(pct int) {
 							ipc.SendProgress("COMPRESSING", pct, inst)
 						})
 					},
 				)
 			} else {
-				uploadZipPath, encCode, encErr = buildUploadArchive(
+				uploadZipPath, baseArchiveSha, encCode, encErr = buildUploadArchive(
 					tempZip,
 					settings,
 					func(w io.Writer) error {
-						return ziputils.WriteFullZipWithHint(localInstFolder, manifestTotalBytes, w, func(pct int) {
-							ipc.SendProgress("COMPRESSING", pct, inst)
-						})
-					},
-					func(p string) error {
-						return ziputils.CreateFullZipWithHint(localInstFolder, manifestTotalBytes, p, func(pct int) {
+						return ziputils.WriteFullZipWithHintContext(ctx, localInstFolder, manifestTotalBytes, w, func(pct int) {
 							ipc.SendProgress("COMPRESSING", pct, inst)
 						})
 					},
@@ -341,12 +368,6 @@ func UploadWithContext(ctx context.Context, args []string) {
 			if encErr != nil {
 				_ = os.RemoveAll(tmpZipDir)
 				ipc.SendError(encCode, encErr.Error(), inst)
-				continue
-			}
-			baseArchiveSha, shaErr := computeFileSHA256(uploadZipPath)
-			if shaErr != nil {
-				_ = os.RemoveAll(tmpZipDir)
-				ipc.SendError("HASH_FAILED", shaErr.Error(), inst)
 				continue
 			}
 
@@ -421,7 +442,9 @@ func UploadWithContext(ctx context.Context, args []string) {
 				_, upErr := p.UploadJSON(ctx, metaName, metaData, metaExistingID)
 				return upErr
 			}); mErr != nil {
-				ipc.Logf("[upload] avertissement : upload metadata cloud échoué pour %s : %v", inst, mErr)
+				ipc.Logf("[upload] erreur : upload metadata cloud échoué pour %s : %v", inst, mErr)
+				ipc.SendError("META_UPLOAD_FAILED", fmt.Sprintf("Échec mise à jour des métadonnées Cloud : %v", mErr), inst)
+				continue
 			}
 			if b, err := json.MarshalIndent(metaData, "", "  "); err == nil {
 				if wErr := osWriteFileAtomic(paths.GetMetaPath(safeInst), b, 0644); wErr != nil {
@@ -453,7 +476,7 @@ func UploadWithContext(ctx context.Context, args []string) {
 			}
 
 			// Sauvegarde du manifest en local
-			if b, err := json.MarshalIndent(newManifest, "", "  "); err == nil {
+			if b, err := json.Marshal(newManifest); err == nil {
 				if wErr := osWriteFileAtomic(localManifestFile, b, 0644); wErr != nil {
 					ipc.Logf("[upload] avertissement : sauvegarde manifest local échouée : %v", wErr)
 				}
@@ -469,7 +492,19 @@ func UploadWithContext(ctx context.Context, args []string) {
 			})
 		} else {
 			// Sauvegarde différentielle (Delta Sync)
-			diff := scanner.CompareManifests(remoteManifest, newManifest)
+			remoteForDiff := remoteManifest
+			if selectiveProfile != "" && selectiveProfile != "FULL" {
+				remoteForDiff = make(scanner.Manifest)
+				for k, v := range remoteManifest {
+					if scanner.IsPathAllowedByProfile(k, selectiveProfile) {
+						remoteForDiff[k] = v
+					} else if _, exists := newManifest[k]; !exists {
+						// Préserver les entrées hors profil dans le manifeste fusionné
+						newManifest[k] = v
+					}
+				}
+			}
+			diff := scanner.CompareManifests(remoteForDiff, newManifest)
 			if !diff.HasChanges {
 				ipc.Send(ipc.BaseMessage{
 					Type:      "SUCCESS",
@@ -492,16 +527,11 @@ func UploadWithContext(ctx context.Context, args []string) {
 			tempDelta := filepath.Join(tmpDeltaDir, fmt.Sprintf("delta_%s.zip", safeInst))
 
 			ipc.SendProgress("COMPRESSING", 0, inst)
-			uploadDeltaPath, encCode, encErr := buildUploadArchive(
+			uploadDeltaPath, deltaArchiveSha, encCode, encErr := buildUploadArchive(
 				tempDelta,
 				settings,
 				func(w io.Writer) error {
-					return ziputils.WriteDeltaZip(localInstFolder, filesToZip, diff.Deleted, w, func(pct int) {
-						ipc.SendProgress("COMPRESSING", pct, inst)
-					})
-				},
-				func(p string) error {
-					return ziputils.CreateDeltaZip(localInstFolder, filesToZip, diff.Deleted, p, func(pct int) {
+					return ziputils.WriteDeltaZipContext(ctx, localInstFolder, filesToZip, diff.Deleted, w, func(pct int) {
 						ipc.SendProgress("COMPRESSING", pct, inst)
 					})
 				},
@@ -511,27 +541,11 @@ func UploadWithContext(ctx context.Context, args []string) {
 				ipc.SendError(encCode, encErr.Error(), inst)
 				continue
 			}
-			deltaArchiveSha, shaErr := computeFileSHA256(uploadDeltaPath)
-			if shaErr != nil {
-				_ = os.RemoveAll(tmpDeltaDir)
-				ipc.SendError("HASH_FAILED", shaErr.Error(), inst)
-				continue
-			}
 
 			deltaName := fmt.Sprintf("%s%s_%d.zip", PrefixDelta, safeInst, time.Now().UnixMilli())
 			ipc.SendProgress("UPLOADING", 0, inst)
-			var deltaID string
-			upDeltaOpts := retryOpts
-			upDeltaOpts.Label = "uploadDelta(" + inst + ")"
-			err = retry.Do(ctx, upDeltaOpts, func() error {
-				id, upErr := p.UploadZip(ctx, deltaName, uploadDeltaPath, "", func(pct int) {
-					ipc.SendProgress("UPLOADING", pct, inst)
-				})
-				if upErr != nil {
-					return upErr
-				}
-				deltaID = id
-				return nil
+			deltaID, err := p.UploadZip(ctx, deltaName, uploadDeltaPath, "", func(pct int) {
+				ipc.SendProgress("UPLOADING", pct, inst)
 			})
 			_ = os.RemoveAll(tmpDeltaDir)
 			if err != nil {
@@ -624,7 +638,7 @@ func UploadWithContext(ctx context.Context, args []string) {
 			}
 
 			// Sauvegarde du manifest en local
-			if b, err := json.MarshalIndent(newManifest, "", "  "); err == nil {
+			if b, err := json.Marshal(newManifest); err == nil {
 				if wErr := osWriteFileAtomic(localManifestFile, b, 0644); wErr != nil {
 					ipc.Logf("[upload] avertissement : sauvegarde manifest local échouée : %v", wErr)
 				}
@@ -835,18 +849,8 @@ func uploadFullBackupAtomicWithContext(
 		stagingBackupName := fmt.Sprintf("GensHorizon_Staging_%s_backup_%d.zip", safeInst, stamp)
 		stagingManifestName := fmt.Sprintf("GensHorizon_Staging_%s_manifest_%d.json", safeInst, stamp)
 
-		var stagedBaseID string
-		upStageOpts := retryOpts
-		upStageOpts.Label = "uploadStagingBase(" + inst + ")"
-		err := retry.Do(ctx, upStageOpts, func() error {
-			id, upErr := p.UploadZip(ctx, stagingBackupName, tempZip, "", func(pct int) {
-				ipc.SendProgress("UPLOADING", pct, inst)
-			})
-			if upErr != nil {
-				return upErr
-			}
-			stagedBaseID = id
-			return nil
+		stagedBaseID, err := p.UploadZip(ctx, stagingBackupName, tempZip, "", func(pct int) {
+			ipc.SendProgress("UPLOADING", pct, inst)
 		})
 		if err != nil {
 			return "", "", "UPLOAD_FAILED", err
@@ -892,18 +896,8 @@ func uploadFullBackupAtomicWithContext(
 		return promotedBaseID, promotedManifestID, "", nil
 	}
 
-	var newBaseID string
-	upBaseOpts := retryOpts
-	upBaseOpts.Label = "uploadBase(" + inst + ")"
-	err := retry.Do(ctx, upBaseOpts, func() error {
-		id, upErr := p.UploadZip(ctx, baseBackupName, tempZip, existingBaseID, func(pct int) {
-			ipc.SendProgress("UPLOADING", pct, inst)
-		})
-		if upErr != nil {
-			return upErr
-		}
-		newBaseID = id
-		return nil
+	newBaseID, err := p.UploadZip(ctx, baseBackupName, tempZip, existingBaseID, func(pct int) {
+		ipc.SendProgress("UPLOADING", pct, inst)
 	})
 	if err != nil {
 		return "", "", "UPLOAD_FAILED", err

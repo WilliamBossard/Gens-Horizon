@@ -45,7 +45,7 @@ func (d *DropboxProvider) getAccessToken() (string, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if d.tokenData.AccessToken == "" || ((d.tokenData.ExpiryDate == 0 || time.Now().UnixMilli() > (d.tokenData.ExpiryDate-60000)) && d.tokenData.RefreshToken != "") {
+	if d.tokenData.AccessToken == "" || (d.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (d.tokenData.ExpiryDate-60000) && d.tokenData.RefreshToken != "") {
 		if d.tokenData.RefreshToken != "" {
 			if err := d.refreshToken(); err != nil {
 				return "", err

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -19,6 +20,31 @@ import (
 
 // MinMultiRangeSize définit la taille minimale pour déclencher un téléchargement parallèle multi-segments (30 Mo)
 const MinMultiRangeSize = int64(30 * 1024 * 1024)
+
+// retryBackoffDelay calcule un délai exponentiel borné à 30s avec jitter (0-20%)
+// aligné sur retry.Do pour éviter les tempêtes de requêtes simultanées.
+func retryBackoffDelay(attempt int, baseDelayMs int) time.Duration {
+	if attempt <= 0 {
+		return 0
+	}
+	delay := time.Duration(baseDelayMs) * time.Millisecond
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay >= 30*time.Second {
+			delay = 30 * time.Second
+			break
+		}
+	}
+	var jitter time.Duration
+	if jitterRange := int64(delay / 5); jitterRange > 0 {
+		jitter = time.Duration(rand.Int63n(jitterRange))
+	}
+	actual := delay + jitter
+	if actual > 30*time.Second {
+		actual = 30 * time.Second
+	}
+	return actual
+}
 
 func parseContentRangeStart(hdr string) (int64, bool) {
 	trimmed := strings.TrimSpace(hdr)
@@ -343,7 +369,7 @@ func downloadMultiRangeWithContext(
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
-					case <-time.After(time.Duration(attempt*1000) * time.Millisecond):
+					case <-time.After(retryBackoffDelay(attempt, 1000)):
 					}
 				}
 				sleptRetryAfter = false
@@ -362,12 +388,17 @@ func downloadMultiRangeWithContext(
 					b, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
 					_ = r.Body.Close()
 					chunkErr = fmt.Errorf("chunk %d HTTP %d (expected 206): %s", c.id, r.StatusCode, sanitizeHTTPBody(b))
-					if ra := retry.ParseRetryAfter(r.Header.Get("Retry-After")); ra > 0 && (r.StatusCode == http.StatusTooManyRequests || r.StatusCode == http.StatusServiceUnavailable) {
-						sleptRetryAfter = true
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case <-time.After(ra):
+					if r.StatusCode >= 400 && r.StatusCode < 500 && r.StatusCode != http.StatusTooManyRequests && r.StatusCode != http.StatusRequestTimeout {
+						return chunkErr
+					}
+					if attempt < maxRetries-1 {
+						if ra := retry.ParseRetryAfter(r.Header.Get("Retry-After")); ra > 0 && (r.StatusCode == http.StatusTooManyRequests || r.StatusCode == http.StatusServiceUnavailable) {
+							sleptRetryAfter = true
+							select {
+							case <-ctx.Done():
+								return ctx.Err()
+							case <-time.After(ra):
+							}
 						}
 					}
 					continue
@@ -594,7 +625,7 @@ func downloadWithResumeWithContext(
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(time.Duration(attempt*1500) * time.Millisecond):
+			case <-time.After(retryBackoffDelay(attempt, 1500)):
 			}
 		}
 		sleptRetryAfter = false

@@ -115,7 +115,7 @@ func QuotaWithContext(ctx context.Context, args []string) {
 		}
 	}
 
-	var instances []ipc.QuotaInstance
+	instances := make([]ipc.QuotaInstance, 0, len(instanceMap))
 	for name, bytes := range instanceMap {
 		instances = append(instances, ipc.QuotaInstance{
 			Name:       name,

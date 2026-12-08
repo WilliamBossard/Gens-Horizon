@@ -45,7 +45,7 @@ func (o *OneDriveProvider) getAccessToken() (string, error) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	if o.tokenData.AccessToken == "" || ((o.tokenData.ExpiryDate == 0 || time.Now().UnixMilli() > (o.tokenData.ExpiryDate-60000)) && o.tokenData.RefreshToken != "") {
+	if o.tokenData.AccessToken == "" || (o.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (o.tokenData.ExpiryDate-60000) && o.tokenData.RefreshToken != "") {
 		if o.tokenData.RefreshToken != "" {
 			if err := o.refreshToken(); err != nil {
 				return "", err
@@ -116,6 +116,15 @@ func (o *OneDriveProvider) refreshToken() error {
 	}
 
 	return nil
+}
+
+func isAllowedOneDriveGraphURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "graph.microsoft.com" || strings.HasSuffix(host, ".graph.microsoft.com")
 }
 
 func isAllowedOneDriveURL(rawURL string) bool {
@@ -253,7 +262,7 @@ func (o *OneDriveProvider) ListFiles(ctx context.Context, nameContains string) (
 			}
 		}
 
-		if res.NextLink != "" && !isAllowedOneDriveURL(res.NextLink) {
+		if res.NextLink != "" && !isAllowedOneDriveGraphURL(res.NextLink) {
 			return nil, fmt.Errorf("onedrive pagination URL suspecte : %s", res.NextLink)
 		}
 		nextURL = res.NextLink

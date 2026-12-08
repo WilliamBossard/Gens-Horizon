@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -54,16 +55,20 @@ func deriveE2EKey(passphrase string, salt []byte, iters int) ([]byte, error) {
 
 func makeChunkNonce(baseNonce []byte, chunkIdx uint64, isLast bool) []byte {
 	nonce := make([]byte, e2eNonceLen)
-	copy(nonce, baseNonce)
+	return fillChunkNonce(nonce, baseNonce, chunkIdx, isLast)
+}
+
+func fillChunkNonce(dst []byte, baseNonce []byte, chunkIdx uint64, isLast bool) []byte {
+	copy(dst, baseNonce)
 	var idxBytes [8]byte
 	binary.BigEndian.PutUint64(idxBytes[:], chunkIdx)
 	for i := 0; i < 8; i++ {
-		nonce[4+i] ^= idxBytes[i]
+		dst[4+i] ^= idxBytes[i]
 	}
 	if isLast {
-		nonce[0] ^= 0x80
+		dst[0] ^= 0x80
 	}
-	return nonce
+	return dst
 }
 
 // EncryptFileE2E chiffre srcPath vers dstPath en streaming par blocs AES-256-GCM.
@@ -78,29 +83,44 @@ func EncryptFileE2E(srcPath, dstPath, passphrase string) error {
 
 // EncryptStreamE2E chiffre le flux in vers dstPath en streaming par blocs AES-256-GCM.
 func EncryptStreamE2E(in io.Reader, dstPath, passphrase string) error {
+	_, _, err := EncryptStreamE2EWithHash(in, dstPath, passphrase)
+	return err
+}
+
+type e2eCountWriter struct {
+	n int64
+}
+
+func (w *e2eCountWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+// EncryptStreamE2EWithHash chiffre le flux in vers dstPath et retourne le SHA-256 hex et la taille du fichier chiffré.
+func EncryptStreamE2EWithHash(in io.Reader, dstPath, passphrase string) (string, int64, error) {
 	if passphrase == "" {
-		return errors.New("passphrase E2E vide")
+		return "", 0, errors.New("passphrase E2E vide")
 	}
 	salt := make([]byte, e2eSaltLen)
 	if _, err := rand.Read(salt); err != nil {
-		return err
+		return "", 0, err
 	}
 	baseNonce := make([]byte, e2eNonceLen)
 	if _, err := rand.Read(baseNonce); err != nil {
-		return err
+		return "", 0, err
 	}
 	key, err := deriveE2EKey(passphrase, salt, e2ePbkdf2ItersV2)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	gcm, err := cipher.NewGCM(block)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 
 	br := bufio.NewReaderSize(in, 256*1024)
@@ -108,9 +128,11 @@ func EncryptStreamE2E(in io.Reader, dstPath, passphrase string) error {
 	tmpPath := fmt.Sprintf("%s.tmp.%d", dstPath, os.Getpid())
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
-	bw := bufio.NewWriterSize(out, 256*1024)
+	hasher := sha256.New()
+	var cw e2eCountWriter
+	bw := bufio.NewWriterSize(io.MultiWriter(out, hasher, &cw), 256*1024)
 	committed := false
 	defer func() {
 		if !committed {
@@ -120,37 +142,38 @@ func EncryptStreamE2E(in io.Reader, dstPath, passphrase string) error {
 	}()
 
 	if _, err := bw.Write([]byte(e2eMagicV2)); err != nil {
-		return err
+		return "", 0, err
 	}
 	if _, err := bw.Write(salt); err != nil {
-		return err
+		return "", 0, err
 	}
 	if _, err := bw.Write(baseNonce); err != nil {
-		return err
+		return "", 0, err
 	}
 
 	buf := make([]byte, e2eChunkSize)
 	ctBuf := make([]byte, 0, e2eChunkSize+gcm.Overhead())
 	var chunkIdx uint64
 	var aad [9]byte
+	var nonceBuf [e2eNonceLen]byte
 	for {
 		n, rErr := io.ReadFull(br, buf)
 		isLast := rErr == io.EOF || rErr == io.ErrUnexpectedEOF
 		if rErr != nil && !isLast {
-			return rErr
+			return "", 0, rErr
 		}
 		if n == 0 && chunkIdx > 0 && isLast {
 			// Marqueur de fin explicite si le fichier est un multiple exact de e2eChunkSize
 			binary.BigEndian.PutUint64(aad[:8], chunkIdx)
 			aad[8] = 1
-			ct := gcm.Seal(ctBuf[:0], makeChunkNonce(baseNonce, chunkIdx, true), nil, aad[:])
+			ct := gcm.Seal(ctBuf[:0], fillChunkNonce(nonceBuf[:], baseNonce, chunkIdx, true), nil, aad[:])
 			var lenBuf [4]byte
 			binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
 			if _, err := bw.Write(lenBuf[:]); err != nil {
-				return err
+				return "", 0, err
 			}
 			if _, err := bw.Write(ct); err != nil {
-				return err
+				return "", 0, err
 			}
 			break
 		}
@@ -161,14 +184,14 @@ func EncryptStreamE2E(in io.Reader, dstPath, passphrase string) error {
 		} else {
 			aad[8] = 0
 		}
-		ct := gcm.Seal(ctBuf[:0], makeChunkNonce(baseNonce, chunkIdx, isLast), buf[:n], aad[:])
+		ct := gcm.Seal(ctBuf[:0], fillChunkNonce(nonceBuf[:], baseNonce, chunkIdx, isLast), buf[:n], aad[:])
 		var lenBuf [4]byte
 		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(ct)))
 		if _, err := bw.Write(lenBuf[:]); err != nil {
-			return err
+			return "", 0, err
 		}
 		if _, err := bw.Write(ct); err != nil {
-			return err
+			return "", 0, err
 		}
 		chunkIdx++
 		if isLast {
@@ -177,19 +200,19 @@ func EncryptStreamE2E(in io.Reader, dstPath, passphrase string) error {
 	}
 
 	if err := bw.Flush(); err != nil {
-		return err
+		return "", 0, err
 	}
 	if err := out.Sync(); err != nil {
-		return err
+		return "", 0, err
 	}
 	if err := out.Close(); err != nil {
-		return err
+		return "", 0, err
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return err
+		return "", 0, err
 	}
 	committed = true
-	return nil
+	return hex.EncodeToString(hasher.Sum(nil)), cw.n, nil
 }
 
 // DecryptFileE2E déchiffre srcPath (format GHE2E1) vers dstPath en vérifiant l'authenticité de chaque bloc.
@@ -252,6 +275,7 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 	var lenBuf [4]byte
 	var chunkIdx uint64
 	var aad [9]byte
+	var nonceBuf [e2eNonceLen]byte
 	maxCt := uint32(e2eChunkSize + gcm.Overhead())
 	ctBuf := make([]byte, maxCt)
 	ptBuf := make([]byte, 0, e2eChunkSize)
@@ -271,7 +295,7 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 		// Essayer d'abord bloc intermédiaire, puis bloc final
 		binary.BigEndian.PutUint64(aad[:8], chunkIdx)
 		aad[8] = 0
-		if pt, err := gcm.Open(ptBuf[:0], makeChunkNonce(baseNonce, chunkIdx, false), ct, aad[:]); err == nil {
+		if pt, err := gcm.Open(ptBuf[:0], fillChunkNonce(nonceBuf[:], baseNonce, chunkIdx, false), ct, aad[:]); err == nil {
 			if len(pt) > 0 {
 				if _, wErr := bw.Write(pt); wErr != nil {
 					return wErr
@@ -282,7 +306,7 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 		}
 
 		aad[8] = 1
-		pt, err := gcm.Open(ptBuf[:0], makeChunkNonce(baseNonce, chunkIdx, true), ct, aad[:])
+		pt, err := gcm.Open(ptBuf[:0], fillChunkNonce(nonceBuf[:], baseNonce, chunkIdx, true), ct, aad[:])
 		if err != nil {
 			if chunkIdx == 0 {
 				return ErrE2EMismatch

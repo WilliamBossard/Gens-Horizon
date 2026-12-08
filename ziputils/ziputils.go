@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bufio"
 	"compress/flate"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -202,6 +203,10 @@ func (br *atomicBudgetReader) Read(p []byte) (int, error) {
 }
 
 func extractZipEntriesParallelWithLimits(cleanTarget string, filesToExtract []*zip.File, maxTotalBytes int64, maxSingleBytes int64, onProgress func(pct int)) error {
+	return extractZipEntriesParallelWithLimitsContext(context.Background(), cleanTarget, filesToExtract, maxTotalBytes, maxSingleBytes, onProgress)
+}
+
+func extractZipEntriesParallelWithLimitsContext(ctx context.Context, cleanTarget string, filesToExtract []*zip.File, maxTotalBytes int64, maxSingleBytes int64, onProgress func(pct int)) error {
 	total := len(filesToExtract)
 	if total == 0 {
 		if onProgress != nil {
@@ -248,6 +253,10 @@ func extractZipEntriesParallelWithLimits(cleanTarget string, filesToExtract []*z
 		go func() {
 			defer wg.Done()
 			for zf := range taskChan {
+				if ctx.Err() != nil {
+					setErr(ctx.Err())
+					return
+				}
 				errMu.Lock()
 				hasErr := firstErr != nil
 				errMu.Unlock()
@@ -392,6 +401,17 @@ func VerifyZipIntegrity(zipPath string) error {
 
 // ExtractZip extrait de manière sécurisée une archive (protection Zip Slip + anti Zip-Bomb) avec extraction parallèle
 func ExtractZip(zipPath string, targetPath string, onProgress func(pct int)) error {
+	return ExtractZipContext(context.Background(), zipPath, targetPath, onProgress)
+}
+
+// ExtractZipContext extrait une archive avec prise en charge de l'annulation coopérative via ctx.
+func ExtractZipContext(ctx context.Context, zipPath string, targetPath string, onProgress func(pct int)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("archive corrompue : %w", err)
@@ -429,6 +449,9 @@ func ExtractZip(zipPath string, targetPath string, onProgress func(pct int)) err
 	var filesToExtract []*zip.File
 	seenPathsLower := make(map[string]int, len(zr.File))
 	for _, zf := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Ignorer les liens symboliques
 		if zf.Mode()&os.ModeSymlink != 0 {
 			continue
@@ -494,7 +517,7 @@ func ExtractZip(zipPath string, targetPath string, onProgress func(pct int)) err
 		}
 	}
 
-	return extractZipEntriesParallel(cleanTarget, filesToExtract, onProgress)
+	return extractZipEntriesParallelWithLimitsContext(ctx, cleanTarget, filesToExtract, maxZipExtractTotalBytes, maxZipSingleFileBytes, onProgress)
 }
 
 // WriteFullZip compresse l'intégralité d'un dossier d'instance directement dans un io.Writer
@@ -505,6 +528,17 @@ func WriteFullZip(sourceFolder string, out io.Writer, onProgress func(pct int)) 
 // WriteFullZipWithHint compresse l'intégralité d'un dossier d'instance dans un io.Writer en réutilisant totalBytesHint
 // s'il est fourni (> 0) pour éviter une double traversée WalkDir.
 func WriteFullZipWithHint(sourceFolder string, totalBytesHint int64, out io.Writer, onProgress func(pct int)) error {
+	return WriteFullZipWithHintContext(context.Background(), sourceFolder, totalBytesHint, out, onProgress)
+}
+
+// WriteFullZipWithHintContext compresse un dossier d'instance avec annulation coopérative via ctx.
+func WriteFullZipWithHintContext(ctx context.Context, sourceFolder string, totalBytesHint int64, out io.Writer, onProgress func(pct int)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	isIgnoredEntry := func(d os.DirEntry, fullPath string) bool {
 		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			return true
@@ -550,6 +584,9 @@ func WriteFullZipWithHint(sourceFolder string, totalBytesHint int64, out io.Writ
 	lastPct := -1
 
 	err := filepath.WalkDir(sourceFolder, func(p string, d os.DirEntry, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		if err != nil {
 			return nil
 		}
@@ -603,6 +640,11 @@ func WriteFullZipWithHint(sourceFolder string, totalBytesHint int64, out io.Writ
 
 		var writeErr error
 		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				zipBufPool.Put(bufPtr)
+				_ = inFile.Close()
+				return ctxErr
+			}
 			n, rErr := inFile.Read(buf)
 			if n > 0 {
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
@@ -633,11 +675,10 @@ func WriteFullZipWithHint(sourceFolder string, totalBytesHint int64, out io.Writ
 		return writeErr
 	})
 
-	closeErr := zw.Close()
 	if err != nil {
 		return err
 	}
-	return closeErr
+	return zw.Close()
 }
 
 // CreateFullZip compresse l'intégralité d'un dossier d'instance dans un fichier avec tampon de 256 Ko
@@ -677,11 +718,24 @@ type DeltaMetadata struct {
 
 // WriteDeltaZip écrit une archive différentielle directement dans un io.Writer
 func WriteDeltaZip(sourceFolder string, files []string, deletedFiles []string, out io.Writer, onProgress func(pct int)) error {
+	return WriteDeltaZipContext(context.Background(), sourceFolder, files, deletedFiles, out, onProgress)
+}
+
+// WriteDeltaZipContext écrit une archive différentielle avec annulation coopérative via ctx.
+func WriteDeltaZipContext(ctx context.Context, sourceFolder string, files []string, deletedFiles []string, out io.Writer, onProgress func(pct int)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	var totalBytes int64
-	for _, rel := range files {
-		fullPath := filepath.Join(sourceFolder, filepath.FromSlash(rel))
-		if info, err := os.Stat(fullPath); err == nil && !info.IsDir() {
-			totalBytes += info.Size()
+	if onProgress != nil {
+		for _, rel := range files {
+			fullPath := filepath.Join(sourceFolder, filepath.FromSlash(rel))
+			if info, err := os.Stat(fullPath); err == nil && !info.IsDir() {
+				totalBytes += info.Size()
+			}
 		}
 	}
 
@@ -756,6 +810,11 @@ func WriteDeltaZip(sourceFolder string, files []string, deletedFiles []string, o
 		buf := *bufPtr
 
 		for {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				zipBufPool.Put(bufPtr)
+				_ = inFile.Close()
+				return ctxErr
+			}
 			n, rErr := inFile.Read(buf)
 			if n > 0 {
 				if _, wErr := w.Write(buf[:n]); wErr != nil {
@@ -819,6 +878,17 @@ func CreateDeltaZip(sourceFolder string, files []string, deletedFiles []string, 
 
 // ApplyDelta extrait les fichiers modifiés et supprime les fichiers supprimés indiqués dans __delta__.json en parallèle
 func ApplyDelta(deltaZipPath string, targetFolder string, onProgress func(pct int)) error {
+	return ApplyDeltaContext(context.Background(), deltaZipPath, targetFolder, onProgress)
+}
+
+// ApplyDeltaContext extrait une archive delta avec annulation coopérative via ctx.
+func ApplyDeltaContext(ctx context.Context, deltaZipPath string, targetFolder string, onProgress func(pct int)) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(deltaZipPath)
 	if err != nil {
 		return fmt.Errorf("archive delta corrompue : %w", err)
@@ -853,6 +923,9 @@ func ApplyDelta(deltaZipPath string, targetFolder string, onProgress func(pct in
 
 	// 1. Détection de __delta__.json, validation Zip Slip / budget et collecte des entrées
 	for _, zf := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		normMetaName := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(zf.Name)), "./")
 		if strings.EqualFold(normMetaName, "__delta__.json") {
 			rc, err := zf.Open()
@@ -911,10 +984,34 @@ func ApplyDelta(deltaZipPath string, targetFolder string, onProgress func(pct in
 		}
 	}
 
+	// Détecter tout conflit fichier vs dossier parent dans l'archive delta avant extraction parallèle
+	dirPrefixes := make(map[string]struct{}, len(filesToExtract))
+	for _, zf := range filesToExtract {
+		cleanDest, _ := isZipEntrySafeUnder(cleanTarget, zf.Name)
+		cur := filepath.Dir(cleanDest)
+		for len(cur) > len(cleanTarget) {
+			dirPrefixes[zipDedupKey(cur)] = struct{}{}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+	for _, zf := range filesToExtract {
+		cleanDest, _ := isZipEntrySafeUnder(cleanTarget, zf.Name)
+		if _, isParent := dirPrefixes[zipDedupKey(cleanDest)]; isParent {
+			return fmt.Errorf("conflit fichier/répertoire dans l'archive delta : %s", zf.Name)
+		}
+	}
+
 	// 2. Suppression des fichiers orphelins indiqués dans le manifest du delta + élagage des dossiers vides
 	//    Exécuté AVANT la création des répertoires cibles afin que pruneEmptyParentDirs ne supprime pas un
 	//    dossier qui doit recevoir un nouveau fichier du même delta (ex: rotation d'une DLL dans natives/).
 	for _, rel := range deletedFiles {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cleanDel, ok := isZipEntrySafeUnder(cleanTarget, rel)
 		if !ok || cleanDel == cleanTarget {
 			continue
@@ -937,5 +1034,5 @@ func ApplyDelta(deltaZipPath string, targetFolder string, onProgress func(pct in
 		}
 	}
 
-	return extractZipEntriesParallel(cleanTarget, filesToExtract, onProgress)
+	return extractZipEntriesParallelWithLimitsContext(ctx, cleanTarget, filesToExtract, maxZipExtractTotalBytes, maxZipSingleFileBytes, onProgress)
 }

@@ -1,6 +1,7 @@
 package operations
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,16 @@ import (
 )
 
 func Rollback(args []string) {
+	RollbackWithContext(context.Background(), args)
+}
+
+func RollbackWithContext(ctx context.Context, args []string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return
+	}
 	targetInst := parseTargetInstance(args)
 	instDir := paths.GetInstancesFolder()
 
@@ -27,7 +38,7 @@ func Rollback(args []string) {
 			return
 		}
 
-		var rollbacks []ipc.RollbackItem
+		rollbacks := make([]ipc.RollbackItem, 0)
 		for _, e := range entries {
 			if !e.IsDir() {
 				continue
@@ -113,13 +124,18 @@ func Rollback(args []string) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		ipc.SendError("CANCELLED", err.Error(), targetInst)
+		return
+	}
+
 	// Restauration atomique via dossier temporaire pour éviter toute perte si la copie échoue
 	if err := swapRestoreSnapshot(bestFolder, targetPath); err != nil {
 		ipc.SendError("RESTORE_FAILED", fmt.Sprintf("Échec de restauration du rollback : %v", err), targetInst)
 		return
 	}
 
-	newManifest, genErr := scanner.GenerateManifest(targetPath, nil)
+	newManifest, genErr := scanner.GenerateManifestWithProfileContext(ctx, targetPath, nil, false, "")
 	if genErr != nil {
 		ipc.Logf("[rollback] Avertissement régénération manifest local : %v", genErr)
 	} else {

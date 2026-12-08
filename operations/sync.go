@@ -365,7 +365,7 @@ func SyncWithContext(ctx context.Context, args []string) {
 			}
 
 			ipc.SendProgress("EXTRACTING", 0, inst)
-			err = ziputils.ExtractZip(plainBase, localPath, func(pct int) {
+			err = ziputils.ExtractZipContext(ctx, plainBase, localPath, func(pct int) {
 				ipc.SendProgress("EXTRACTING", pct, inst)
 			})
 			_ = os.RemoveAll(baseTmpDir)
@@ -479,7 +479,7 @@ func SyncWithContext(ctx context.Context, args []string) {
 		for i, d := range deltas {
 			res := dlResults[i]
 			ipc.Logf("[sync] Application du delta cloud : %s (taille: %d octets)", d.file.Name, d.file.Size)
-			if aErr := ziputils.ApplyDelta(res.tempPath, localPath, func(pct int) {
+			if aErr := ziputils.ApplyDeltaContext(ctx, res.tempPath, localPath, func(pct int) {
 				ipc.SendDeltaProgress("APPLYING_DELTA", pct, inst, d.file.Name)
 			}); aErr != nil {
 				applyFailed = fmt.Sprintf("Échec application delta %s : %v", d.file.Name, aErr)
@@ -507,7 +507,7 @@ func SyncWithContext(ctx context.Context, args []string) {
 				continue
 			}
 			localManifestFile := paths.GetManifestPath(safeInst)
-			if b, err := json.MarshalIndent(remoteM, "", "  "); err == nil {
+			if b, err := json.Marshal(remoteM); err == nil {
 				if wErr := osWriteFileAtomic(localManifestFile, b, 0644); wErr != nil {
 					restoreOnSyncFailure()
 					ipc.SendError("MANIFEST_SAVE_FAILED", wErr.Error(), inst)
@@ -628,19 +628,23 @@ func handleCloudListWithContext(ctx context.Context, cloudIndex map[string]provi
 	}
 	metaWg.Wait()
 
+	// Pré-grouper les deltas par slug en O(files) au lieu de O(instances * files)
+	deltaCounts := make(map[string]int)
+	deltaSizes := make(map[string]int64)
+	for name, f := range cloudIndex {
+		if slug, _, ok := ParseDeltaFileName(name); ok {
+			deltaCounts[slug]++
+			deltaSizes[slug] += f.Size
+		}
+	}
+
 	var richList []ipc.RichInstanceInfo
 	for _, instName := range list {
 		baseName := PrefixBackup + instName + ".zip"
 		baseFile := cloudIndex[baseName]
 
-		var totalSize int64 = baseFile.Size
-		var deltaCount int
-		for name, f := range cloudIndex {
-			if _, ok := MatchDeltaForInstance(name, instName); ok {
-				deltaCount++
-				totalSize += f.Size
-			}
-		}
+		deltaCount := deltaCounts[instName]
+		totalSize := baseFile.Size + deltaSizes[instName]
 
 		realName := instName
 		var iconData *string
@@ -715,22 +719,34 @@ func handleDeleteWithContext(ctx context.Context, retryOpts retry.Options, targe
 	metaName := fmt.Sprintf("%s%s.json", PrefixMeta, safeInst)
 
 	var deleteErrs []string
+	var delMu sync.Mutex
+	var delWg sync.WaitGroup
+	delSem := make(chan struct{}, 4)
 	for name, f := range cloudIndex {
 		_, isMatchingDelta := MatchDeltaForInstance(name, safeInst)
 		if name == baseBackupName || name == manifestName || name == metaName || isMatchingDelta {
-			delErr := retry.Do(ctx, retryOpts, func() error {
-				err := p.DeleteFile(ctx, f.ID)
-				if errors.Is(err, providers.ErrNotFound) {
-					return nil
+			delWg.Add(1)
+			delSem <- struct{}{}
+			go func(fname string, cf providers.CloudFile) {
+				defer delWg.Done()
+				defer func() { <-delSem }()
+				delErr := retry.Do(ctx, retryOpts, func() error {
+					err := p.DeleteFile(ctx, cf.ID)
+					if errors.Is(err, providers.ErrNotFound) {
+						return nil
+					}
+					return err
+				})
+				if delErr != nil {
+					ipc.Logf("[sync] Échec suppression Cloud '%s' (%s) : %v", fname, cf.ID, delErr)
+					delMu.Lock()
+					deleteErrs = append(deleteErrs, fmt.Sprintf("%s: %v", fname, delErr))
+					delMu.Unlock()
 				}
-				return err
-			})
-			if delErr != nil {
-				ipc.Logf("[sync] Échec suppression Cloud '%s' (%s) : %v", name, f.ID, delErr)
-				deleteErrs = append(deleteErrs, fmt.Sprintf("%s: %v", name, delErr))
-			}
+			}(name, f)
 		}
 	}
+	delWg.Wait()
 	providers.InvalidateCloudIndexCache()
 
 	if len(deleteErrs) > 0 {

@@ -14,15 +14,22 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/paths"
 )
 
+var (
+	cachedMaxRetriesOnce sync.Once
+	cachedMaxRetriesVal  int
+)
+
 func effectiveMaxRetries() int {
-	n := paths.LoadSettings().MaxRetries
-	if n < 1 {
-		return 3
-	}
-	if n > 10 {
-		return 10
-	}
-	return n
+	cachedMaxRetriesOnce.Do(func() {
+		n := paths.LoadSettings().MaxRetries
+		if n < 1 {
+			n = 3
+		} else if n > 10 {
+			n = 10
+		}
+		cachedMaxRetriesVal = n
+	})
+	return cachedMaxRetriesVal
 }
 
 type uploadSessionEntry struct {
@@ -32,11 +39,39 @@ type uploadSessionEntry struct {
 
 var uploadSessionMu sync.Mutex
 
+type precomputedFileHash struct {
+	size   int64
+	sha256 string
+}
+
+var precomputedFileHashes = make(map[string]precomputedFileHash)
+
+// RegisterFileSHA256 enregistre le SHA-256 calculé à la volée d'une archive locale
+// pour éviter à computeUploadSessionKey de relire et hacher tout le fichier sur disque.
+func RegisterFileSHA256(srcPath string, fileSize int64, sha256Hex string) {
+	if srcPath == "" || sha256Hex == "" {
+		return
+	}
+	uploadSessionMu.Lock()
+	precomputedFileHashes[srcPath] = precomputedFileHash{size: fileSize, sha256: sha256Hex}
+	uploadSessionMu.Unlock()
+}
+
 func getUploadSessionsPath() string {
 	return filepath.Join(paths.GetCacheDir(), "upload_sessions.json")
 }
 
 func computeUploadSessionKey(provider, remoteName, srcPath string, fileSize int64) string {
+	uploadSessionMu.Lock()
+	cached, ok := precomputedFileHashes[srcPath]
+	if ok {
+		delete(precomputedFileHashes, srcPath)
+	}
+	uploadSessionMu.Unlock()
+	if ok && cached.size == fileSize && cached.sha256 != "" {
+		return fmt.Sprintf("%s:%s:%d:%s", provider, remoteName, fileSize, cached.sha256)
+	}
+
 	f, err := os.Open(srcPath)
 	if err != nil {
 		return fmt.Sprintf("%s:%s:%d", provider, remoteName, fileSize)
