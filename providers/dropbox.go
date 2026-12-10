@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,14 +19,16 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/auth"
 	"github.com/WilliamBossard/Gens-Horizon/config"
 	"github.com/WilliamBossard/Gens-Horizon/ipc"
+	"github.com/WilliamBossard/Gens-Horizon/retry"
 )
 
 type DropboxProvider struct {
 	tokenData auth.TokenData
-	creds     config.ProviderConfig
-	tokenPath string
-	client    *http.Client
-	mu        sync.Mutex
+	creds       config.ProviderConfig
+	tokenPath   string
+	client      *http.Client
+	mu          sync.Mutex
+	refreshCall *tokenRefreshCall
 }
 
 func NewDropboxProvider(tokenData auth.TokenData, creds config.ProviderConfig, tokenPath string) *DropboxProvider {
@@ -43,87 +46,185 @@ func (d *DropboxProvider) Name() string {
 
 func (d *DropboxProvider) getAccessToken() (string, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-
-	if d.tokenData.AccessToken == "" || (d.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (d.tokenData.ExpiryDate-60000) && d.tokenData.RefreshToken != "") {
-		if d.tokenData.RefreshToken != "" {
-			if err := d.refreshToken(); err != nil {
-				return "", err
-			}
+	needsRefresh := (d.tokenData.AccessToken == "" || (d.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (d.tokenData.ExpiryDate-60000))) && d.tokenData.RefreshToken != ""
+	if !needsRefresh {
+		if d.tokenData.AccessToken == "" && d.tokenData.RefreshToken == "" {
+			d.mu.Unlock()
+			return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
 		}
+		tok := d.tokenData.AccessToken
+		d.mu.Unlock()
+		return tok, nil
 	}
-	if d.tokenData.AccessToken == "" && d.tokenData.RefreshToken == "" {
-		return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
-	}
-	return d.tokenData.AccessToken, nil
+	return d.doSingleflightRefreshLocked()
 }
 
-func (d *DropboxProvider) refreshToken() error {
+func (d *DropboxProvider) doSingleflightRefreshLocked() (string, error) {
+	if call := d.refreshCall; call != nil {
+		d.mu.Unlock()
+		<-call.done
+		return call.token, call.err
+	}
+	refreshTok := d.tokenData.RefreshToken
+	call := &tokenRefreshCall{done: make(chan struct{})}
+	d.refreshCall = call
+	d.mu.Unlock()
+
+	if refreshTok == "" {
+		err := errors.New("dropbox: aucun refresh_token disponible")
+		d.mu.Lock()
+		d.refreshCall = nil
+		d.mu.Unlock()
+		call.err = err
+		close(call.done)
+		return "", err
+	}
+
 	form := url.Values{
 		"client_id":     {d.creds.ClientID},
-		"refresh_token": {d.tokenData.RefreshToken},
+		"refresh_token": {refreshTok},
 		"grant_type":    {"refresh_token"},
 	}
 	if d.creds.ClientSecret != "" {
 		form.Set("client_secret", d.creds.ClientSecret)
 	}
 
+	var refreshErr error
 	req, err := http.NewRequestWithContext(baseContext(), "POST", "https://api.dropboxapi.com/oauth2/token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := d.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+		refreshErr = err
+	} else {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := d.client.Do(req)
+		if err != nil {
+			refreshErr = err
+		} else {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				refreshErr = newProviderHTTPError("erreur refresh token Dropbox", resp, bodyBytes)
+			} else {
+				var res struct {
+					AccessToken string `json:"access_token"`
+					ExpiresIn   int64  `json:"expires_in"`
+				}
+				if uErr := json.Unmarshal(bodyBytes, &res); uErr != nil {
+					refreshErr = uErr
+				} else {
+					d.mu.Lock()
+					d.tokenData.AccessToken = res.AccessToken
+					if res.ExpiresIn > 0 {
+						d.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
+					}
+					tokCopy := d.tokenData
+					d.refreshCall = nil
+					d.mu.Unlock()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode != http.StatusOK {
-		return newProviderHTTPError("erreur refresh token Dropbox", resp, bodyBytes)
+					if eErr := auth.EncryptToken(d.tokenPath, tokCopy); eErr != nil {
+						ipc.Logf("[dropbox] Échec sauvegarde token rafraîchi : %v", eErr)
+					}
+					call.token = res.AccessToken
+					close(call.done)
+					return res.AccessToken, nil
+				}
+			}
+		}
 	}
 
-	var res struct {
-		AccessToken string `json:"access_token"`
-		ExpiresIn   int64  `json:"expires_in"`
-	}
-	if err := json.Unmarshal(bodyBytes, &res); err != nil {
-		return err
-	}
-
-	d.tokenData.AccessToken = res.AccessToken
-	if res.ExpiresIn > 0 {
-		d.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
-	}
-
-	if err := auth.EncryptToken(d.tokenPath, d.tokenData); err != nil {
-		ipc.Logf("[dropbox] Échec sauvegarde token rafraîchi : %v", err)
-	}
-
-	return nil
+	d.mu.Lock()
+	d.refreshCall = nil
+	d.mu.Unlock()
+	call.err = refreshErr
+	close(call.done)
+	return "", refreshErr
 }
 
 func (d *DropboxProvider) refreshTokenIfStale(failedToken string) (string, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-
 	if d.tokenData.AccessToken != "" && d.tokenData.AccessToken != failedToken {
-		if d.tokenData.AccessToken == "" && d.tokenData.RefreshToken == "" {
-			return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
+		tok := d.tokenData.AccessToken
+		d.mu.Unlock()
+		return tok, nil
+	}
+	return d.doSingleflightRefreshLocked()
+}
+
+func (d *DropboxProvider) doRPCInto(ctx context.Context, endpoint string, reqBody any, dst any) error {
+	if ctx == nil {
+		ctx = baseContext()
+	}
+	tok, err := d.getAccessToken()
+	if err != nil {
+		return err
+	}
+
+	var bodyBytes []byte
+	if reqBody != nil {
+		bodyBytes, err = json.Marshal(reqBody)
+		if err != nil {
+			return err
 		}
-		return d.tokenData.AccessToken, nil
 	}
-	if d.tokenData.RefreshToken == "" {
-		return "", errors.New("dropbox: aucun refresh_token disponible")
+
+	buildReq := func(token string) (*http.Request, error) {
+		var bodyReader io.Reader
+		if bodyBytes != nil {
+			bodyReader = bytes.NewReader(bodyBytes)
+		}
+		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.dropboxapi.com/2/"+endpoint, bodyReader)
+		if rErr != nil {
+			return nil, rErr
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		return req, nil
 	}
-	if err := d.refreshToken(); err != nil {
-		return "", err
+
+	req, err := buildReq(tok)
+	if err != nil {
+		return err
 	}
-	if d.tokenData.AccessToken == "" && d.tokenData.RefreshToken == "" {
-		return "", errors.New("[dropbox] aucun token d'accès ou de rafraîchissement disponible")
+
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return err
 	}
-	return d.tokenData.AccessToken, nil
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		newTok, rErr := d.refreshTokenIfStale(tok)
+		if rErr != nil {
+			return rErr
+		}
+		req2, err := buildReq(newTok)
+		if err != nil {
+			return err
+		}
+		resp2, err := d.client.Do(req2)
+		if err != nil {
+			return err
+		}
+		if resp2.StatusCode != http.StatusOK {
+			errBytes, _ := io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
+			_ = resp2.Body.Close()
+			return newProviderHTTPError("dropbox RPC "+endpoint, resp2, errBytes)
+		}
+		err = json.NewDecoder(io.LimitReader(resp2.Body, 16*1024*1024)).Decode(dst)
+		_ = resp2.Body.Close()
+		return err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		errBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		_ = resp.Body.Close()
+		return newProviderHTTPError("dropbox RPC "+endpoint, resp, errBytes)
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 16*1024*1024)).Decode(dst)
+	_ = resp.Body.Close()
+	return err
 }
 
 func (d *DropboxProvider) doRPC(ctx context.Context, endpoint string, reqBody any) ([]byte, error) {
@@ -215,11 +316,6 @@ func (d *DropboxProvider) ListFiles(ctx context.Context, nameContains string) ([
 		"limit":                               1000,
 	}
 
-	respBytes, err := d.doRPC(ctx, "files/list_folder", body)
-	if err != nil {
-		return nil, err
-	}
-
 	type Entry struct {
 		Tag            string `json:".tag"`
 		ID             string `json:"id"`
@@ -232,7 +328,7 @@ func (d *DropboxProvider) ListFiles(ctx context.Context, nameContains string) ([
 		Cursor  string  `json:"cursor"`
 		HasMore bool    `json:"has_more"`
 	}
-	if err := json.Unmarshal(respBytes, &res); err != nil {
+	if err := d.doRPCInto(ctx, "files/list_folder", body, &res); err != nil {
 		return nil, err
 	}
 
@@ -442,9 +538,10 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 		var lastErr error
 		authRefreshed := false
 		didRefreshThisIter := false
+		sleptRetryAfter := false
 
 		for attempt := 0; attempt < maxAttempts; {
-			if attempt > 0 && !didRefreshThisIter {
+			if attempt > 0 && !didRefreshThisIter && !sleptRetryAfter {
 				select {
 				case <-ctx.Done():
 					return nil, ctx.Err()
@@ -452,6 +549,7 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 				}
 			}
 			didRefreshThisIter = false
+			sleptRetryAfter = false
 
 			tok, gErr := d.getAccessToken()
 			if gErr != nil {
@@ -488,7 +586,7 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 			if resp.StatusCode == http.StatusOK {
 				return b, nil
 			}
-			if resp.StatusCode == http.StatusConflict {
+			if resp.StatusCode == http.StatusConflict && !strings.HasSuffix(endpoint, "/upload_session/finish") {
 				var conflictBody struct {
 					Error struct {
 						Tag           string `json:".tag"`
@@ -522,6 +620,7 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 				if wErr := waitChunkRetryAfter(ctx, resp, 0); wErr != nil {
 					return nil, wErr
 				}
+				sleptRetryAfter = true
 			}
 			attempt++
 		}
@@ -554,22 +653,43 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 		return res.ID, nil
 	}
 
-	// Pour les fichiers > dropboxChunkSize : session d'upload par blocs
-	firstChunk := dropboxChunkSize
-	startBytes, err := uploadSegment("https://content.dropboxapi.com/2/files/upload_session/start", map[string]any{"close": false}, 0, firstChunk)
-	if err != nil {
-		return "", err
+	// Pour les fichiers > dropboxChunkSize : session d'upload par blocs (avec reprise persistée)
+	sessKey := computeUploadSessionKey("dropbox", targetPath, srcPath, fileSize)
+	var sessionID string
+	var offset int64
+
+	if savedSess, ok := loadUploadSession(sessKey); ok {
+		parts := strings.SplitN(savedSess, "|", 2)
+		if len(parts) == 2 && parts[0] != "" {
+			if savedOff, pErr := strconv.ParseInt(parts[1], 10, 64); pErr == nil && savedOff > 0 && savedOff < fileSize {
+				sessionID = parts[0]
+				offset = savedOff
+				ipc.Logf("[dropbox] Reprise de session d'upload pour %s à l'octet %d/%d", name, offset, fileSize)
+			}
+		}
+		if sessionID == "" {
+			clearUploadSession(sessKey)
+		}
 	}
 
-	var sRes struct {
-		SessionID string `json:"session_id"`
-	}
-	if err := json.Unmarshal(startBytes, &sRes); err != nil || sRes.SessionID == "" {
-		return "", fmt.Errorf("dropbox session_id invalide : %v", err)
-	}
-	sessionID := sRes.SessionID
+	if sessionID == "" {
+		firstChunk := dropboxChunkSize
+		startBytes, err := uploadSegment("https://content.dropboxapi.com/2/files/upload_session/start", map[string]any{"close": false}, 0, firstChunk)
+		if err != nil {
+			return "", err
+		}
 
-	offset := firstChunk
+		var sRes struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(startBytes, &sRes); err != nil || sRes.SessionID == "" {
+			return "", fmt.Errorf("dropbox session_id invalide : %v", err)
+		}
+		sessionID = sRes.SessionID
+		offset = firstChunk
+		saveUploadSession(sessKey, fmt.Sprintf("%s|%d", sessionID, offset), 48*time.Hour)
+	}
+
 	for offset+dropboxChunkSize < fileSize {
 		chunkLen := dropboxChunkSize
 		if _, err := uploadSegment("https://content.dropboxapi.com/2/files/upload_session/append_v2", map[string]any{
@@ -579,9 +699,14 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 			},
 			"close": false,
 		}, offset, chunkLen); err != nil {
+			var httpErr *retry.HTTPError
+			if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusConflict || httpErr.StatusCode == http.StatusUnauthorized) {
+				clearUploadSession(sessKey)
+			}
 			return "", err
 		}
 		offset += chunkLen
+		saveUploadSession(sessKey, fmt.Sprintf("%s|%d", sessionID, offset), 48*time.Hour)
 	}
 
 	// Dernier bloc : upload_session/finish
@@ -599,6 +724,10 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 		},
 	}, offset, finalLen)
 	if err != nil {
+		var httpErr *retry.HTTPError
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusConflict || httpErr.StatusCode == http.StatusUnauthorized) {
+			clearUploadSession(sessKey)
+		}
 		return "", err
 	}
 
@@ -608,7 +737,11 @@ func (d *DropboxProvider) UploadZip(ctx context.Context, name string, srcPath st
 	if err := json.Unmarshal(finBytes, &res); err != nil {
 		return "", err
 	}
+	if strings.TrimSpace(res.ID) == "" {
+		return "", fmt.Errorf("dropbox upload_session/finish : identifiant de fichier manquant dans la réponse")
+	}
 
+	clearUploadSession(sessKey)
 	InvalidateCloudIndexCache()
 	if onProgress != nil {
 		onProgress(100)

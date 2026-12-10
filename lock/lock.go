@@ -29,6 +29,7 @@ func getLockFilePath() string {
 func WithFileLock(lockPath string, timeout time.Duration, fn func() error) error {
 	_ = os.MkdirAll(filepath.Dir(lockPath), 0700)
 	deadline := time.Now().Add(timeout)
+	delay := 15 * time.Millisecond
 	for {
 		if f, ok := acquireOSLock(lockPath); ok {
 			defer releaseOSLock(f)
@@ -37,7 +38,10 @@ func WithFileLock(lockPath string, timeout time.Duration, fn func() error) error
 		if time.Now().After(deadline) {
 			return fmt.Errorf("délai d'attente dépassé pour le verrou %s", lockPath)
 		}
-		time.Sleep(15 * time.Millisecond)
+		time.Sleep(delay)
+		if delay < 100*time.Millisecond {
+			delay = min(delay*2, 100*time.Millisecond)
+		}
 	}
 }
 

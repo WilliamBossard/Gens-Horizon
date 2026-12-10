@@ -160,7 +160,7 @@ func initAuthData() error {
 			}
 		}
 		if !sealedByOS {
-			ipc.Logf("[auth] AVERTISSEMENT : aucun trousseau OS fonctionnel (DPAPI/keyring), salt.key stocké localement avec permissions 0600 uniquement.")
+			return errors.New("aucun trousseau OS fonctionnel (DPAPI/keyring) pour protéger salt.key")
 		}
 		if err := writeAtomicFile(sFile, toWrite, 0600); err != nil {
 			return fmt.Errorf("impossible d'écrire le salt de sécurité (salt.key) : %w", err)
@@ -216,12 +216,16 @@ func GetSecretKey() ([]byte, error) {
 	authMu.Lock()
 	defer authMu.Unlock()
 	if secretKey != nil {
-		return secretKey, nil
+		out := make([]byte, len(secretKey))
+		copy(out, secretKey)
+		return out, nil
 	}
 	if err := initAuthData(); err != nil {
 		return nil, err
 	}
-	return secretKey, nil
+	out := make([]byte, len(secretKey))
+	copy(out, secretKey)
+	return out, nil
 }
 
 // Encrypt chiffre du texte en AES-256-GCM selon le format v2 Horizon (HKDF-SHA256):
@@ -314,7 +318,7 @@ func Decrypt(encryptedText string) (string, bool, error) {
 		}
 		return plaintext, true, nil
 	} else if len(parts) >= 2 {
-		// Format legacy AES-256-CBC (iv:ciphertext)
+		// Deprecated: format legacy AES-256-CBC sans HMAC (iv:ciphertext), conservé uniquement pour la migration de tokens locaux.
 		iv, err := hex.DecodeString(parts[0])
 		if err != nil {
 			return "", false, fmt.Errorf("%w: IV CBC hex invalide", ErrTokenCorrupted)
@@ -389,7 +393,9 @@ func GetSecureToken(filePath string, target any) error {
 				return fmt.Errorf("%w: json token invalide (%v)", ErrTokenCorrupted, err)
 			}
 			ipc.Logf("[Auth] Sécurisation immédiate du token en clair : %s", filePath)
-			_ = encryptTokenUnlocked(filePath, target)
+			if encErr := encryptTokenUnlocked(filePath, target); encErr != nil {
+				return fmt.Errorf("échec sécurisation du token en clair : %w", encErr)
+			}
 			return nil
 		}
 
@@ -404,7 +410,9 @@ func GetSecureToken(filePath string, target any) error {
 
 		if needsMigration {
 			ipc.Logf("[Auth] Migration du token legacy CBC vers GCM : %s", filePath)
-			_ = encryptTokenUnlocked(filePath, target)
+			if encErr := encryptTokenUnlocked(filePath, target); encErr != nil {
+				ipc.Logf("[Auth] AVERTISSEMENT : échec migration token vers GCM (%v)", encErr)
+			}
 		}
 
 		return nil
@@ -433,41 +441,7 @@ func EncryptToken(filePath string, tokenData any) error {
 }
 
 func writeAtomicFile(filePath string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0700); err != nil {
-		return err
-	}
-	tmpFile := fmt.Sprintf("%s.tmp.%d.%d", filePath, os.Getpid(), time.Now().UnixNano())
-	f, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpFile)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpFile)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpFile)
-		return err
-	}
-	var renameErr error
-	for attempt := 0; attempt < 5; attempt++ {
-		if err := os.Rename(tmpFile, filePath); err == nil {
-			return nil
-		} else {
-			renameErr = err
-		}
-		if attempt < 4 {
-			time.Sleep(time.Duration(40*(attempt+1)) * time.Millisecond)
-		}
-	}
-	_ = os.Remove(tmpFile)
-	return renameErr
+	return paths.WriteFileAtomic(filePath, data, perm)
 }
 
 // TokenData représente la structure standard d'un jeton OAuth2

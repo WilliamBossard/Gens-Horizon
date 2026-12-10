@@ -56,7 +56,7 @@ func SaveE2EPassphrase(passphrase string) error {
 		}
 	}
 	if !sealedByOS {
-		ipc.Logf("[auth] AVERTISSEMENT : aucun trousseau OS fonctionnel (DPAPI/keyring), e2e.key stocké localement avec permissions 0600 uniquement.")
+		return errors.New("aucun trousseau OS fonctionnel (DPAPI/keyring) pour protéger e2e.key")
 	}
 	target := getE2EKeyPath()
 	var oldKeyringRef []byte
@@ -86,6 +86,7 @@ func LoadE2EPassphrase() (string, error) {
 		return "", err
 	}
 	var plain []byte
+	needsMigration := false
 	if bytes.HasPrefix(raw, []byte(e2eDpapiPrefix)) {
 		plain, err = dpapiUnprotect(raw[len(e2eDpapiPrefix):])
 		if err != nil {
@@ -98,12 +99,19 @@ func LoadE2EPassphrase() (string, error) {
 		}
 	} else {
 		plain = raw
+		needsMigration = true
 	}
 	var payload e2eKeyPayload
 	if err := json.Unmarshal(plain, &payload); err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(payload.Passphrase), nil
+	clean := strings.TrimSpace(payload.Passphrase)
+	if needsMigration && len(clean) >= 12 {
+		if mErr := SaveE2EPassphrase(clean); mErr != nil {
+			ipc.Logf("[auth] AVERTISSEMENT : échec migration e2e.key vers DPAPI/trousseau (%v).", mErr)
+		}
+	}
+	return clean, nil
 }
 
 // GenerateRecoveryPassphrase génère une clé de récupération lisible au format GH-XXXX-XXXX-XXXX-XXXX.

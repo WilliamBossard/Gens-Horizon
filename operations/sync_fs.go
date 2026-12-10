@@ -49,9 +49,9 @@ func restoreInPlace(snapshotDir, targetPath string) error {
 	}
 
 	var extraPaths []string
-	_ = filepath.WalkDir(targetPath, func(path string, d os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
+	if walkErr := filepath.WalkDir(targetPath, func(path string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
 		}
 		rel, err := filepath.Rel(targetPath, path)
 		if err != nil || rel == "." {
@@ -68,11 +68,16 @@ func restoreInPlace(snapshotDir, targetPath string) error {
 			extraPaths = append(extraPaths, path)
 		}
 		return nil
-	})
-	for i := len(extraPaths) - 1; i >= 0; i-- {
-		_ = os.Remove(extraPaths[i])
+	}); walkErr != nil {
+		return walkErr
 	}
-	return nil
+	var removeErr error
+	for i := len(extraPaths) - 1; i >= 0; i-- {
+		if rErr := os.Remove(extraPaths[i]); rErr != nil && !os.IsNotExist(rErr) && removeErr == nil {
+			removeErr = rErr
+		}
+	}
+	return removeErr
 }
 
 var rollbackCopyBufPool = sync.Pool{

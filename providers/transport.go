@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/WilliamBossard/Gens-Horizon/retry"
@@ -62,6 +63,23 @@ func newProviderHTTPError(prefix string, resp *http.Response, body []byte) *retr
 	}
 }
 
+var allowLoopbackForTests atomic.Bool
+
+func isBlockedNetIP(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	// CGNAT 100.64.0.0/10
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && (b[1]&0xC0) == 64 {
+			return true
+		}
+	}
+	return false
+}
+
 // defaultPooledTransport est un transport HTTP mutualisé entre tous les providers Cloud
 // optimisé pour le débit élevé, la réutilisation des sockets TLS et HTTP/2.
 var defaultPooledTransport = &http.Transport{
@@ -69,6 +87,19 @@ var defaultPooledTransport = &http.Transport{
 	DialContext: (&net.Dialer{
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
+		Control: func(network, address string, c syscall.RawConn) error {
+			if allowLoopbackForTests.Load() {
+				return nil
+			}
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil {
+				return fmt.Errorf("adresse réseau invalide (%s) : %w", address, err)
+			}
+			if isBlockedNetIP(ap.Addr()) {
+				return fmt.Errorf("connexion vers IP privée/locale bloquée (SSRF) : %s", ap.Addr())
+			}
+			return nil
+		},
 	}).DialContext,
 	ForceAttemptHTTP2:     true,
 	MaxIdleConns:          100,
@@ -88,18 +119,7 @@ func isBlockedRedirectIP(host string) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
-	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsUnspecified() {
-		return true
-	}
-	// CGNAT 100.64.0.0/10
-	if addr.Is4() {
-		b := addr.As4()
-		if b[0] == 100 && (b[1]&0xC0) == 64 {
-			return true
-		}
-	}
-	return false
+	return isBlockedNetIP(addr)
 }
 
 func validatePooledRedirect(req *http.Request, via []*http.Request) error {
@@ -109,8 +129,11 @@ func validatePooledRedirect(req *http.Request, via []*http.Request) error {
 	if req.URL == nil {
 		return fmt.Errorf("URL de redirection vide")
 	}
-	// Autoriser les tests locaux httptest uniquement si la requête initiale ciblait déjà un serveur loopback HTTP
-	if len(via) > 0 && via[0].URL != nil && via[0].URL.Scheme == "http" && isBlockedRedirectIP(via[0].URL.Hostname()) {
+	// Autoriser les tests locaux httptest uniquement si la requête initiale ET la cible sont loopback HTTP
+	if allowLoopbackForTests.Load() &&
+		len(via) > 0 && via[0].URL != nil &&
+		via[0].URL.Scheme == "http" && isBlockedRedirectIP(via[0].URL.Hostname()) &&
+		req.URL.Scheme == "http" && isBlockedRedirectIP(req.URL.Hostname()) {
 		return nil
 	}
 	if !strings.EqualFold(req.URL.Scheme, "https") {
@@ -139,9 +162,15 @@ func NewPooledClient(timeout time.Duration) *http.Client {
 // tout en appliquant le timeout voulu, ou retombe sur NewPooledClient.
 func clientWithTimeout(base *http.Client, timeout time.Duration) *http.Client {
 	if base != nil && base.Transport != nil {
+		checkRedirect := base.CheckRedirect
+		if checkRedirect == nil {
+			checkRedirect = validatePooledRedirect
+		}
 		return &http.Client{
-			Transport: base.Transport,
-			Timeout:   timeout,
+			Transport:     base.Transport,
+			Timeout:       timeout,
+			CheckRedirect: checkRedirect,
+			Jar:           base.Jar,
 		}
 	}
 	return NewPooledClient(timeout)
@@ -151,6 +180,12 @@ func clientWithTimeout(base *http.Client, timeout time.Duration) *http.Client {
 // (les téléchargements longs sont protégés par un timeout d'inactivité côté lecture).
 func streamingClient(base *http.Client) *http.Client {
 	return clientWithTimeout(base, 0)
+}
+
+type tokenRefreshCall struct {
+	done  chan struct{}
+	token string
+	err   error
 }
 
 const uploadIdleTimeout = 90 * time.Second

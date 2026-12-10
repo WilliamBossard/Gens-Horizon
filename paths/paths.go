@@ -123,7 +123,7 @@ func GetManifestsDir() string {
 // GetCacheDir renvoie le sous-dossier cache/ (caches UI)
 func GetCacheDir() string {
 	dir := filepath.Join(GetHorizonDataDir(), "cache")
-	_ = os.MkdirAll(dir, 0755)
+	_ = os.MkdirAll(dir, 0700)
 	return dir
 }
 

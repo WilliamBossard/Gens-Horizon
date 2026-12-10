@@ -366,7 +366,7 @@ func extractZipEntriesParallelWithLimitsContext(ctx context.Context, cleanTarget
 func isPrecompressed(filename string) bool {
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch ext {
-	case ".jar", ".zip", ".gz", ".png", ".jpg", ".jpeg", ".ogg", ".mp3", ".webp", ".7z", ".rar":
+	case ".jar", ".zip", ".gz", ".png", ".jpg", ".jpeg", ".ogg", ".mp3", ".webp", ".7z", ".rar", ".mca", ".mcr", ".nbt", ".zst", ".xz":
 		return true
 	default:
 		return false
@@ -732,6 +732,9 @@ func WriteDeltaZipContext(ctx context.Context, sourceFolder string, files []stri
 	var totalBytes int64
 	if onProgress != nil {
 		for _, rel := range files {
+			if _, ok := isZipEntrySafeUnder(sourceFolder, rel); !ok {
+				return fmt.Errorf("chemin relatif delta invalide : %s", rel)
+			}
 			fullPath := filepath.Join(sourceFolder, filepath.FromSlash(rel))
 			if info, err := os.Stat(fullPath); err == nil && !info.IsDir() {
 				totalBytes += info.Size()
@@ -773,7 +776,11 @@ func WriteDeltaZipContext(ctx context.Context, sourceFolder string, files []stri
 	lastPct := -1
 
 	for _, rel := range files {
-		fullPath := filepath.Join(sourceFolder, filepath.FromSlash(rel))
+		fullPath, ok := isZipEntrySafeUnder(sourceFolder, rel)
+		if !ok {
+			_ = zw.Close()
+			return fmt.Errorf("chemin relatif delta invalide : %s", rel)
+		}
 		info, err := os.Lstat(fullPath)
 		if err != nil || info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			continue

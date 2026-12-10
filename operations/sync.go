@@ -22,7 +22,7 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/ziputils"
 )
 
-func maybeDecryptDownloadedZip(zipPath string) (string, string, error) {
+func maybeDecryptDownloadedZip(ctx context.Context, zipPath string) (string, string, error) {
 	enc, err := ziputils.IsE2EEncryptedFile(zipPath)
 	if err != nil {
 		return "", "CORRUPT_ARCHIVE", err
@@ -38,7 +38,7 @@ func maybeDecryptDownloadedZip(zipPath string) (string, string, error) {
 		return "", "E2E_KEY_REQUIRED", errors.New("archive chiffrée : veuillez saisir votre clé de récupération E2E")
 	}
 	decPath := zipPath + ".dec"
-	if err := ziputils.DecryptFileE2E(zipPath, decPath, pass); err != nil {
+	if err := ziputils.DecryptFileE2EContext(ctx, zipPath, decPath, pass); err != nil {
 		if errors.Is(err, ziputils.ErrE2EMismatch) {
 			return "", "E2E_KEY_MISMATCH", errors.New("clé E2E incorrecte pour cette archive")
 		}
@@ -330,7 +330,7 @@ func SyncWithContext(ctx context.Context, args []string) {
 				}
 			}
 
-			plainBase, decCode, decErr := maybeDecryptDownloadedZip(tempBase)
+			plainBase, decCode, decErr := maybeDecryptDownloadedZip(ctx, tempBase)
 			if decErr != nil {
 				_ = os.RemoveAll(baseTmpDir)
 				if isNewInstance {
@@ -420,7 +420,7 @@ func SyncWithContext(ctx context.Context, args []string) {
 							return
 						}
 					}
-					plainDelta, _, decErr := maybeDecryptDownloadedZip(tempDelta)
+					plainDelta, _, decErr := maybeDecryptDownloadedZip(ctx, tempDelta)
 					if decErr != nil {
 						_ = os.RemoveAll(dTmpDir)
 						ipc.Logf("[sync] Échec déchiffrement delta %s : %v", item.file.Name, decErr)
@@ -783,7 +783,8 @@ func createRollbackSnapshot(localPath string) (string, error) {
 	instDir := filepath.Dir(localPath)
 	folderName := filepath.Base(localPath)
 	timestamp := time.Now().UnixMilli()
-	rollbackFolder := filepath.Join(instDir, fmt.Sprintf("%s_rollback_%d", folderName, timestamp))
+	seq := deltaSeq.Add(1)
+	rollbackFolder := filepath.Join(instDir, fmt.Sprintf("%s_rollback_%d_%d", folderName, timestamp, seq))
 
 	if err := copyDir(localPath, rollbackFolder, true); err != nil {
 		ipc.Logf("[sync] Impossible de créer le snapshot rollback : %v", err)

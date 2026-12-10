@@ -25,10 +25,11 @@ import (
 
 type GoogleProvider struct {
 	tokenData auth.TokenData
-	creds     config.ProviderConfig
-	tokenPath string
-	client    *http.Client
-	mu        sync.Mutex
+	creds       config.ProviderConfig
+	tokenPath   string
+	client      *http.Client
+	mu          sync.Mutex
+	refreshCall *tokenRefreshCall
 }
 
 func NewGoogleProvider(tokenData auth.TokenData, creds config.ProviderConfig, tokenPath string) *GoogleProvider {
@@ -46,77 +47,105 @@ func (g *GoogleProvider) Name() string {
 
 func (g *GoogleProvider) getAccessToken() (string, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
-	if g.tokenData.AccessToken == "" || (g.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (g.tokenData.ExpiryDate-60000)) {
-		if err := g.refreshToken(); err != nil {
-			return "", err
-		}
+	needsRefresh := g.tokenData.AccessToken == "" || (g.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (g.tokenData.ExpiryDate-60000))
+	if !needsRefresh {
+		tok := g.tokenData.AccessToken
+		g.mu.Unlock()
+		return tok, nil
 	}
-	return g.tokenData.AccessToken, nil
+	return g.doSingleflightRefreshLocked()
 }
 
-func (g *GoogleProvider) refreshToken() error {
-	if g.tokenData.RefreshToken == "" {
-		return errors.New("aucun refresh_token disponible")
+func (g *GoogleProvider) doSingleflightRefreshLocked() (string, error) {
+	if call := g.refreshCall; call != nil {
+		g.mu.Unlock()
+		<-call.done
+		return call.token, call.err
+	}
+	refreshTok := g.tokenData.RefreshToken
+	call := &tokenRefreshCall{done: make(chan struct{})}
+	g.refreshCall = call
+	g.mu.Unlock()
+
+	if refreshTok == "" {
+		err := errors.New("aucun refresh_token disponible")
+		g.mu.Lock()
+		g.refreshCall = nil
+		g.mu.Unlock()
+		call.err = err
+		close(call.done)
+		return "", err
 	}
 
 	form := url.Values{
 		"client_id":     {g.creds.ClientID},
 		"client_secret": {g.creds.ClientSecret},
-		"refresh_token": {g.tokenData.RefreshToken},
+		"refresh_token": {refreshTok},
 		"grant_type":    {"refresh_token"},
 	}
 
+	var newTok string
+	var refreshErr error
 	req, err := http.NewRequestWithContext(baseContext(), "POST", "https://oauth2.googleapis.com/token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return fmt.Errorf("erreur création requête refresh token : %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("erreur requête refresh token : %w", err)
-	}
-	defer resp.Body.Close()
+		refreshErr = fmt.Errorf("erreur création requête refresh token : %w", err)
+	} else {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := g.client.Do(req)
+		if err != nil {
+			refreshErr = fmt.Errorf("erreur requête refresh token : %w", err)
+		} else {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				refreshErr = newProviderHTTPError("échec rafraîchissement token", resp, bodyBytes)
+			} else {
+				var res struct {
+					AccessToken  string `json:"access_token"`
+					ExpiresIn    int64  `json:"expires_in"`
+					RefreshToken string `json:"refresh_token"`
+				}
+				if uErr := json.Unmarshal(bodyBytes, &res); uErr != nil {
+					refreshErr = uErr
+				} else {
+					g.mu.Lock()
+					g.tokenData.AccessToken = res.AccessToken
+					g.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
+					if res.RefreshToken != "" {
+						g.tokenData.RefreshToken = res.RefreshToken
+					}
+					tokCopy := g.tokenData
+					g.refreshCall = nil
+					g.mu.Unlock()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode != http.StatusOK {
-		return newProviderHTTPError("échec rafraîchissement token", resp, bodyBytes)
+					if eErr := auth.EncryptToken(g.tokenPath, tokCopy); eErr != nil {
+						ipc.Logf("[google] Échec sauvegarde token rafraîchi : %v", eErr)
+					}
+					newTok = res.AccessToken
+					call.token = newTok
+					close(call.done)
+					return newTok, nil
+				}
+			}
+		}
 	}
 
-	var res struct {
-		AccessToken  string `json:"access_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		RefreshToken string `json:"refresh_token"`
-	}
-	if err := json.Unmarshal(bodyBytes, &res); err != nil {
-		return err
-	}
-
-	g.tokenData.AccessToken = res.AccessToken
-	g.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
-	if res.RefreshToken != "" {
-		g.tokenData.RefreshToken = res.RefreshToken
-	}
-
-	if err := auth.EncryptToken(g.tokenPath, g.tokenData); err != nil {
-		ipc.Logf("[google] Échec sauvegarde token rafraîchi : %v", err)
-	}
-
-	return nil
+	g.mu.Lock()
+	g.refreshCall = nil
+	g.mu.Unlock()
+	call.err = refreshErr
+	close(call.done)
+	return "", refreshErr
 }
 
 func (g *GoogleProvider) refreshTokenIfStale(failedToken string) (string, error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-
 	if g.tokenData.AccessToken != "" && g.tokenData.AccessToken != failedToken {
-		return g.tokenData.AccessToken, nil
+		tok := g.tokenData.AccessToken
+		g.mu.Unlock()
+		return tok, nil
 	}
-	if err := g.refreshToken(); err != nil {
-		return "", err
-	}
-	return g.tokenData.AccessToken, nil
+	return g.doSingleflightRefreshLocked()
 }
 
 func (g *GoogleProvider) doRequest(req *http.Request) (*http.Response, error) {
@@ -186,10 +215,9 @@ func (g *GoogleProvider) ListFiles(ctx context.Context, nameContains string) ([]
 			return nil, err
 		}
 
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-		_ = resp.Body.Close()
-
 		if resp.StatusCode != http.StatusOK {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
 			return nil, newProviderHTTPError("[google] listFiles", resp, bodyBytes)
 		}
 
@@ -202,7 +230,9 @@ func (g *GoogleProvider) ListFiles(ctx context.Context, nameContains string) ([]
 				Size         string `json:"size"`
 			} `json:"files"`
 		}
-		if err := json.Unmarshal(bodyBytes, &res); err != nil {
+		err = json.NewDecoder(io.LimitReader(resp.Body, 16*1024*1024)).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
 			return nil, err
 		}
 
@@ -467,31 +497,42 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 	uploadClient := clientWithTimeout(g.client, 5*time.Minute)
 
 	if fileSize == 0 {
-		putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, http.NoBody)
+		var fileID string
+		opts := retry.DefaultOptions()
+		opts.Label = "[google] uploadZip empty"
+		err := retry.Do(ctx, opts, func() error {
+			putReq, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURL, http.NoBody)
+			if err != nil {
+				return err
+			}
+			putReq.ContentLength = 0
+			putResp, err := uploadClient.Do(putReq)
+			if err != nil {
+				return err
+			}
+			defer putResp.Body.Close()
+			respBytes, _ := io.ReadAll(io.LimitReader(putResp.Body, 1<<20))
+			if putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
+				return newProviderHTTPError("[google] échec upload ZIP vide", putResp, respBytes)
+			}
+			var res struct {
+				ID string `json:"id"`
+			}
+			if err := json.Unmarshal(respBytes, &res); err != nil {
+				return err
+			}
+			fileID = res.ID
+			return nil
+		})
 		if err != nil {
 			return "", err
 		}
-		putReq.ContentLength = 0
-		putResp, err := uploadClient.Do(putReq)
-		if err != nil {
-			return "", err
-		}
-		defer putResp.Body.Close()
-		respBytes, _ := io.ReadAll(io.LimitReader(putResp.Body, 1<<20))
-		if putResp.StatusCode != http.StatusOK && putResp.StatusCode != http.StatusCreated {
-			return "", newProviderHTTPError("[google] échec upload ZIP vide", putResp, respBytes)
-		}
-		var res struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(respBytes, &res); err != nil {
-			return "", err
-		}
+		clearUploadSession(sessKey)
 		InvalidateCloudIndexCache()
 		if onProgress != nil {
 			onProgress(100)
 		}
-		return res.ID, nil
+		return fileID, nil
 	}
 
 	var processed int64
@@ -507,20 +548,25 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 		var chunkDone bool
 		var lastErr error
 		maxAttempts := effectiveMaxRetries()
+		sleptRetryAfter := false
 
 		for attempt := 0; attempt < maxAttempts; attempt++ {
-			if attempt > 0 {
+			if attempt > 0 && !sleptRetryAfter {
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
 				case <-time.After(time.Duration(attempt*1500) * time.Millisecond):
 				}
-				if serverOffset, completedBody, qErr := queryGoogleUploadOffset(ctx, uploadClient, uploadURL, fileSize); qErr == nil {
+			}
+			sleptRetryAfter = false
+			if attempt > 0 {
+					if serverOffset, completedBody, qErr := queryGoogleUploadOffset(ctx, uploadClient, uploadURL, fileSize); qErr == nil {
 					if completedBody != nil {
 						var res struct {
 							ID string `json:"id"`
 						}
 						if err := json.Unmarshal(completedBody, &res); err == nil && res.ID != "" {
+							clearUploadSession(sessKey)
 							InvalidateCloudIndexCache()
 							if onProgress != nil {
 								onProgress(100)
@@ -535,6 +581,7 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 							if files, lErr := g.ListFiles(ctx, name); lErr == nil {
 								for _, f := range files {
 									if f.Name == name && f.ID != "" {
+										clearUploadSession(sessKey)
 										InvalidateCloudIndexCache()
 										if onProgress != nil {
 											onProgress(100)
@@ -619,6 +666,7 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 					if wErr := waitChunkRetryAfter(ctx, putResp, 0); wErr != nil {
 						return "", wErr
 					}
+					sleptRetryAfter = true
 				}
 			}
 		}

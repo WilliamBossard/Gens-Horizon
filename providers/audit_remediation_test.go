@@ -14,6 +14,10 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/config"
 )
 
+func init() {
+	allowLoopbackForTests.Store(true)
+}
+
 func TestNewProviderHTTPErrorSanitizesAndParsesRetryAfter(t *testing.T) {
 	resp := &http.Response{
 		StatusCode: http.StatusTooManyRequests,
@@ -141,5 +145,28 @@ func TestOneDriveNextLinkRejectsNonGraphHost(t *testing.T) {
 		if isAllowedOneDriveGraphURL(bad) {
 			t.Fatalf("expected non-Graph pagination URL %q to be rejected", bad)
 		}
+	}
+}
+
+func TestClientWithTimeoutPreservesCheckRedirect(t *testing.T) {
+	base := NewPooledClient(10 * time.Second)
+	derived := clientWithTimeout(base, 5*time.Minute)
+	if derived.CheckRedirect == nil {
+		t.Fatal("expected clientWithTimeout to preserve CheckRedirect from base client")
+	}
+	streamed := streamingClient(base)
+	if streamed.CheckRedirect == nil {
+		t.Fatal("expected streamingClient to preserve CheckRedirect from base client")
+	}
+}
+
+func TestIsBlockedRedirectIPBlocksPrivateAndCGNAT(t *testing.T) {
+	for _, blocked := range []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "localhost", "::1"} {
+		if !isBlockedRedirectIP(blocked) {
+			t.Fatalf("expected %q to be blocked", blocked)
+		}
+	}
+	if isBlockedRedirectIP("8.8.8.8") {
+		t.Fatal("expected 8.8.8.8 not to be blocked")
 	}
 }

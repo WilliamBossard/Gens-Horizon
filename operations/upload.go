@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/WilliamBossard/Gens-Horizon/auth"
@@ -25,6 +26,8 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/scanner"
 	"github.com/WilliamBossard/Gens-Horizon/ziputils"
 )
+
+var deltaSeq atomic.Uint64
 
 func resolveSelectiveProfile(settings config.Settings, inst, safeInst string) string {
 	if !settings.SelectiveSync || len(settings.SelectiveProfiles) == 0 {
@@ -443,6 +446,11 @@ func UploadWithContext(ctx context.Context, args []string) {
 				return upErr
 			}); mErr != nil {
 				ipc.Logf("[upload] erreur : upload metadata cloud échoué pour %s : %v", inst, mErr)
+				// Éviter qu'un meta_<inst>.json obsolète avec l'ancien archiveSha256 ne provoque CORRUPT_ARCHIVE au prochain sync.
+				if metaExistingID != "" {
+					_ = p.DeleteFile(ctx, metaExistingID)
+					providers.InvalidateCloudIndexCache()
+				}
 				ipc.SendError("META_UPLOAD_FAILED", fmt.Sprintf("Échec mise à jour des métadonnées Cloud : %v", mErr), inst)
 				continue
 			}
@@ -542,7 +550,8 @@ func UploadWithContext(ctx context.Context, args []string) {
 				continue
 			}
 
-			deltaName := fmt.Sprintf("%s%s_%d.zip", PrefixDelta, safeInst, time.Now().UnixMilli())
+			seq := deltaSeq.Add(1)
+			deltaName := fmt.Sprintf("%s%s_%d_%d.zip", PrefixDelta, safeInst, time.Now().UnixMilli(), seq)
 			ipc.SendProgress("UPLOADING", 0, inst)
 			deltaID, err := p.UploadZip(ctx, deltaName, uploadDeltaPath, "", func(pct int) {
 				ipc.SendProgress("UPLOADING", pct, inst)

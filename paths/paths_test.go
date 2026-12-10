@@ -125,3 +125,21 @@ func TestLoadSettingsPreservesDefaultsOnPartialJSON(t *testing.T) {
 		t.Errorf("expected defaults to be preserved for omitted fields, got %+v", got)
 	}
 }
+
+func TestWriteFileAtomicRoundtrip(t *testing.T) {
+	tempDir := t.TempDir()
+	target := filepath.Join(tempDir, "nested", "state.json")
+	if err := WriteFileAtomic(target, []byte(`{"ok":1}`), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic failed: %v", err)
+	}
+	if err := WriteFileAtomic(target, []byte(`{"ok":2}`), 0600); err != nil {
+		t.Fatalf("WriteFileAtomic overwrite failed: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if string(got) != `{"ok":2}` {
+		t.Fatalf("unexpected content: %s", string(got))
+	}
+}

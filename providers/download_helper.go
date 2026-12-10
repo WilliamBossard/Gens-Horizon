@@ -269,9 +269,14 @@ func downloadMultiRangeWithContext(
 	}
 
 	// Si le serveur a renvoyé 200 OK au lieu de 206 Partial Content (absence de support Range),
-	// on consomme le corps de resp0 comme flux complet sans gaspiller la requête
+	// on consomme le corps de resp0 comme flux complet sans gaspiller la requête, puis fallback avec retry si coupure.
 	if resp0.StatusCode == http.StatusOK {
-		return streamSingleResponseWithContext(parentCtx, resp0, destPath, totalSize, onProgress)
+		if sErr := streamSingleResponseWithContext(parentCtx, resp0, destPath, totalSize, onProgress); sErr == nil || parentCtx.Err() != nil {
+			return sErr
+		}
+		return downloadWithResumeWithContext(parentCtx, destPath, totalSize, onProgress, func(offset int64) (*http.Response, error) {
+			return makeRequest(offset, -1)
+		})
 	}
 
 	if resp0.StatusCode != http.StatusPartialContent {
@@ -664,7 +669,7 @@ func downloadWithResumeWithContext(
 		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 			_ = resp.Body.Close()
-			if attempt == maxAttempts-1 || (resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests) {
+			if attempt == maxAttempts-1 || (resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout) {
 				return fmt.Errorf("download HTTP %d : %s", resp.StatusCode, sanitizeHTTPBody(b))
 			}
 			if ra := retry.ParseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 && (resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable) {

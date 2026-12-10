@@ -120,7 +120,7 @@ func main() {
 		if err := auth.SaveE2EPassphrase(pass); err != nil {
 			ipc.SendError("E2E_KEY_SAVE_FAILED", err.Error(), "")
 		} else {
-			ipc.Send(map[string]any{"type": "INFO", "message": "E2E_KEY_SAVED", "passphrase": pass})
+			ipc.Send(map[string]any{"type": "INFO", "message": "E2E_KEY_SAVED", "configured": true})
 		}
 	} else if containsCommand(args, "--has-e2e-key") {
 		pass, err := auth.LoadE2EPassphrase()

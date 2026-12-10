@@ -22,10 +22,11 @@ import (
 
 type OneDriveProvider struct {
 	tokenData auth.TokenData
-	creds     config.ProviderConfig
-	tokenPath string
-	client    *http.Client
-	mu        sync.Mutex
+	creds       config.ProviderConfig
+	tokenPath   string
+	client      *http.Client
+	mu          sync.Mutex
+	refreshCall *tokenRefreshCall
 }
 
 func NewOneDriveProvider(tokenData auth.TokenData, creds config.ProviderConfig, tokenPath string) *OneDriveProvider {
@@ -43,22 +44,40 @@ func (o *OneDriveProvider) Name() string {
 
 func (o *OneDriveProvider) getAccessToken() (string, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-
-	if o.tokenData.AccessToken == "" || (o.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (o.tokenData.ExpiryDate-60000) && o.tokenData.RefreshToken != "") {
-		if o.tokenData.RefreshToken != "" {
-			if err := o.refreshToken(); err != nil {
-				return "", err
-			}
+	needsRefresh := (o.tokenData.AccessToken == "" || (o.tokenData.ExpiryDate > 0 && time.Now().UnixMilli() > (o.tokenData.ExpiryDate-60000))) && o.tokenData.RefreshToken != ""
+	if !needsRefresh {
+		if o.tokenData.AccessToken == "" && o.tokenData.RefreshToken == "" {
+			o.mu.Unlock()
+			return "", errors.New("[onedrive] aucun token d'accès ou de rafraîchissement disponible")
 		}
+		tok := o.tokenData.AccessToken
+		o.mu.Unlock()
+		return tok, nil
 	}
-	if o.tokenData.AccessToken == "" && o.tokenData.RefreshToken == "" {
-		return "", errors.New("[onedrive] aucun token d'accès ou de rafraîchissement disponible")
-	}
-	return o.tokenData.AccessToken, nil
+	return o.doSingleflightRefreshLocked()
 }
 
-func (o *OneDriveProvider) refreshToken() error {
+func (o *OneDriveProvider) doSingleflightRefreshLocked() (string, error) {
+	if call := o.refreshCall; call != nil {
+		o.mu.Unlock()
+		<-call.done
+		return call.token, call.err
+	}
+	refreshTok := o.tokenData.RefreshToken
+	call := &tokenRefreshCall{done: make(chan struct{})}
+	o.refreshCall = call
+	o.mu.Unlock()
+
+	if refreshTok == "" {
+		err := errors.New("onedrive: aucun refresh_token disponible")
+		o.mu.Lock()
+		o.refreshCall = nil
+		o.mu.Unlock()
+		call.err = err
+		close(call.done)
+		return "", err
+	}
+
 	scope := o.creds.Scope
 	if scope == "" {
 		scope = "Files.ReadWrite offline_access User.Read"
@@ -66,7 +85,7 @@ func (o *OneDriveProvider) refreshToken() error {
 
 	form := url.Values{
 		"client_id":     {o.creds.ClientID},
-		"refresh_token": {o.tokenData.RefreshToken},
+		"refresh_token": {refreshTok},
 		"grant_type":    {"refresh_token"},
 		"scope":         {scope},
 	}
@@ -74,48 +93,62 @@ func (o *OneDriveProvider) refreshToken() error {
 		form.Set("client_secret", o.creds.ClientSecret)
 	}
 
+	var refreshErr error
 	req, err := http.NewRequestWithContext(baseContext(), "POST", "https://login.microsoftonline.com/common/oauth2/v2.0/token", strings.NewReader(form.Encode()))
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := o.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+		refreshErr = err
+	} else {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp, err := o.client.Do(req)
+		if err != nil {
+			refreshErr = err
+		} else {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				refreshErr = newProviderHTTPError("erreur refresh token OneDrive", resp, bodyBytes)
+			} else {
+				var res struct {
+					AccessToken  string `json:"access_token"`
+					RefreshToken string `json:"refresh_token"`
+					ExpiresIn    int64  `json:"expires_in"`
+					TokenType    string `json:"token_type"`
+				}
+				if uErr := json.Unmarshal(bodyBytes, &res); uErr != nil {
+					refreshErr = uErr
+				} else {
+					o.mu.Lock()
+					o.tokenData.AccessToken = res.AccessToken
+					if res.RefreshToken != "" {
+						o.tokenData.RefreshToken = res.RefreshToken
+					}
+					if res.ExpiresIn > 0 {
+						o.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
+					}
+					if res.TokenType != "" {
+						o.tokenData.TokenType = res.TokenType
+					}
+					tokCopy := o.tokenData
+					o.refreshCall = nil
+					o.mu.Unlock()
 
-	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode != http.StatusOK {
-		return newProviderHTTPError("erreur refresh token OneDrive", resp, bodyBytes)
+					if eErr := auth.EncryptToken(o.tokenPath, tokCopy); eErr != nil {
+						ipc.Logf("[onedrive] Échec sauvegarde token rafraîchi : %v", eErr)
+					}
+					call.token = res.AccessToken
+					close(call.done)
+					return res.AccessToken, nil
+				}
+			}
+		}
 	}
 
-	var res struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int64  `json:"expires_in"`
-		TokenType    string `json:"token_type"`
-	}
-	if err := json.Unmarshal(bodyBytes, &res); err != nil {
-		return err
-	}
-
-	o.tokenData.AccessToken = res.AccessToken
-	if res.RefreshToken != "" {
-		o.tokenData.RefreshToken = res.RefreshToken
-	}
-	if res.ExpiresIn > 0 {
-		o.tokenData.ExpiryDate = time.Now().UnixMilli() + (res.ExpiresIn * 1000)
-	}
-	if res.TokenType != "" {
-		o.tokenData.TokenType = res.TokenType
-	}
-
-	if err := auth.EncryptToken(o.tokenPath, o.tokenData); err != nil {
-		ipc.Logf("[onedrive] Échec sauvegarde token rafraîchi : %v", err)
-	}
-
-	return nil
+	o.mu.Lock()
+	o.refreshCall = nil
+	o.mu.Unlock()
+	call.err = refreshErr
+	close(call.done)
+	return "", refreshErr
 }
 
 func isAllowedOneDriveGraphURL(rawURL string) bool {
@@ -151,24 +184,12 @@ func isAllowedOneDriveURL(rawURL string) bool {
 
 func (o *OneDriveProvider) refreshTokenIfStale(failedToken string) (string, error) {
 	o.mu.Lock()
-	defer o.mu.Unlock()
-
 	if o.tokenData.AccessToken != "" && o.tokenData.AccessToken != failedToken {
-		if o.tokenData.AccessToken == "" && o.tokenData.RefreshToken == "" {
-			return "", errors.New("[onedrive] aucun token d'accès ou de rafraîchissement disponible")
-		}
-		return o.tokenData.AccessToken, nil
+		tok := o.tokenData.AccessToken
+		o.mu.Unlock()
+		return tok, nil
 	}
-	if o.tokenData.RefreshToken == "" {
-		return "", errors.New("onedrive: aucun refresh_token disponible")
-	}
-	if err := o.refreshToken(); err != nil {
-		return "", err
-	}
-	if o.tokenData.AccessToken == "" && o.tokenData.RefreshToken == "" {
-		return "", errors.New("[onedrive] aucun token d'accès ou de rafraîchissement disponible")
-	}
-	return o.tokenData.AccessToken, nil
+	return o.doSingleflightRefreshLocked()
 }
 
 func (o *OneDriveProvider) doRequest(req *http.Request) (*http.Response, error) {
@@ -226,10 +247,9 @@ func (o *OneDriveProvider) ListFiles(ctx context.Context, nameContains string) (
 			return nil, err
 		}
 
-		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-		_ = resp.Body.Close()
-
 		if resp.StatusCode != http.StatusOK {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
 			return nil, newProviderHTTPError("onedrive listFiles", resp, bodyBytes)
 		}
 
@@ -244,7 +264,9 @@ func (o *OneDriveProvider) ListFiles(ctx context.Context, nameContains string) (
 			Value    []Item `json:"value"`
 			NextLink string `json:"@odata.nextLink"`
 		}
-		if err := json.Unmarshal(bodyBytes, &res); err != nil {
+		err = json.NewDecoder(io.LimitReader(resp.Body, 16*1024*1024)).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
 			return nil, err
 		}
 
@@ -392,88 +414,80 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 			}), nil
 		}
 
-		initialBody, err := makeBody()
-		if err != nil {
-			return "", err
-		}
-
 		reqURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/drive/special/approot:/%s:/content", url.PathEscape(name))
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, initialBody)
-		if err != nil {
-			return "", err
-		}
-		req.GetBody = makeBody
-		req.ContentLength = fileSize
-		req.Header.Set("Content-Type", "application/zip")
-
 		uploadClient := clientWithTimeout(o.client, 5*time.Minute)
-		resp, err := o.doRequestWithClient(req, uploadClient)
-		if err != nil {
-			return "", err
-		}
-		defer resp.Body.Close()
+		maxAttempts := effectiveMaxRetries()
+		var lastErr error
+		sleptRetryAfter := false
 
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-			return "", newProviderHTTPError("onedrive simple upload", resp, b)
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			if attempt > 0 && !sleptRetryAfter {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(time.Duration(attempt*1500) * time.Millisecond):
+				}
+			}
+			sleptRetryAfter = false
+
+			initialBody, err := makeBody()
+			if err != nil {
+				return "", err
+			}
+
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, reqURL, initialBody)
+			if err != nil {
+				return "", err
+			}
+			req.GetBody = makeBody
+			req.ContentLength = fileSize
+			req.Header.Set("Content-Type", "application/zip")
+
+			resp, err := o.doRequestWithClient(req, uploadClient)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+			_ = resp.Body.Close()
+
+			if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+				var res struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(b, &res)
+				InvalidateCloudIndexCache()
+				if onProgress != nil {
+					onProgress(100)
+				}
+				return res.ID, nil
+			}
+
+			lastErr = newProviderHTTPError("onedrive simple upload", resp, b)
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusRequestTimeout {
+				return "", lastErr
+			}
+			if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+				if wErr := waitChunkRetryAfter(ctx, resp, 0); wErr != nil {
+					return "", wErr
+				}
+				sleptRetryAfter = true
+			}
 		}
-		var res struct {
-			ID string `json:"id"`
-		}
-		_ = json.Unmarshal(b, &res)
-		InvalidateCloudIndexCache()
-		if onProgress != nil {
-			onProgress(100)
-		}
-		return res.ID, nil
+		return "", lastErr
 	}
 
-	// Pour >= 4 Mo : createUploadSession
-	sessionURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/drive/special/approot:/%s:/createUploadSession", url.PathEscape(name))
-	sessBody, _ := json.Marshal(map[string]any{
-		"item": map[string]any{"@microsoft.graph.conflictBehavior": "replace", "name": name},
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, sessionURL, bytes.NewReader(sessBody))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := o.doRequest(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	sessBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
-	if resp.StatusCode != http.StatusOK {
-		return "", newProviderHTTPError("onedrive createUploadSession", resp, sessBytes)
-	}
-
+	// Pour >= 4 Mo : createUploadSession (avec reprise de session persistée)
+	sessKey := computeUploadSessionKey("onedrive", name, srcPath, fileSize)
 	var sessionRes struct {
 		UploadURL string `json:"uploadUrl"`
 	}
-	if err := json.Unmarshal(sessBytes, &sessionRes); err != nil || sessionRes.UploadURL == "" {
-		return "", errors.New("aucune URL d'upload session retournée par OneDrive")
-	}
-	if !isAllowedOneDriveURL(sessionRes.UploadURL) {
-		return "", fmt.Errorf("sécurité : URL d'upload session OneDrive suspecte %s", sessionRes.UploadURL)
-	}
-
-	// Upload par chunks de 10 Mo avec ProgressReader et reprise
-	chunkSize := int64(10 * 1024 * 1024)
-	file, err := os.Open(srcPath)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-
-	uploadClient := clientWithTimeout(o.client, 5*time.Minute)
 	var offset int64
-	var finalID string
+	resumed := false
 
-	querySessionNextOffset := func() (int64, bool) {
-		req, qErr := http.NewRequestWithContext(ctx, http.MethodGet, sessionRes.UploadURL, nil)
+	querySessionNextOffset := func(targetURL string) (int64, bool) {
+		req, qErr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 		if qErr != nil {
 			return 0, false
 		}
@@ -499,6 +513,59 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 		return nextStart, true
 	}
 
+	if savedURL, ok := loadUploadSession(sessKey); ok && isAllowedOneDriveURL(savedURL) {
+		if nextOff, okOff := querySessionNextOffset(savedURL); okOff && nextOff < fileSize {
+			sessionRes.UploadURL = savedURL
+			offset = nextOff
+			resumed = true
+			ipc.Logf("[onedrive] Reprise de session d'upload pour %s à l'octet %d/%d", name, offset, fileSize)
+		} else {
+			clearUploadSession(sessKey)
+		}
+	}
+
+	if !resumed {
+		sessionURL := fmt.Sprintf("https://graph.microsoft.com/v1.0/me/drive/special/approot:/%s:/createUploadSession", url.PathEscape(name))
+		sessBody, _ := json.Marshal(map[string]any{
+			"item": map[string]any{"@microsoft.graph.conflictBehavior": "replace", "name": name},
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, sessionURL, bytes.NewReader(sessBody))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+
+		resp, err := o.doRequest(req)
+		if err != nil {
+			return "", err
+		}
+		defer resp.Body.Close()
+
+		sessBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+		if resp.StatusCode != http.StatusOK {
+			return "", newProviderHTTPError("onedrive createUploadSession", resp, sessBytes)
+		}
+
+		if err := json.Unmarshal(sessBytes, &sessionRes); err != nil || sessionRes.UploadURL == "" {
+			return "", errors.New("aucune URL d'upload session retournée par OneDrive")
+		}
+		if !isAllowedOneDriveURL(sessionRes.UploadURL) {
+			return "", fmt.Errorf("sécurité : URL d'upload session OneDrive suspecte %s", sessionRes.UploadURL)
+		}
+		saveUploadSession(sessKey, sessionRes.UploadURL, 24*time.Hour)
+	}
+
+	// Upload par chunks de 10 Mo avec ProgressReader et reprise
+	chunkSize := int64(10 * 1024 * 1024)
+	file, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+
+	uploadClient := clientWithTimeout(o.client, 5*time.Minute)
+	var finalID string
+
 	for offset < fileSize {
 		remaining := fileSize - offset
 		currentChunk := chunkSize
@@ -511,14 +578,16 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 		var nextOffset = offset + currentChunk
 
 		maxAttempts := effectiveMaxRetries()
+		sleptRetryAfter := false
 		for attempt := 0; attempt < maxAttempts; attempt++ {
-			if attempt > 0 {
+			if attempt > 0 && !sleptRetryAfter {
 				select {
 				case <-ctx.Done():
 					return "", ctx.Err()
 				case <-time.After(time.Duration(attempt*1500) * time.Millisecond):
 				}
 			}
+			sleptRetryAfter = false
 			if _, err := file.Seek(offset, io.SeekStart); err != nil {
 				return "", err
 			}
@@ -537,7 +606,7 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 			})
 			if err != nil {
 				lastErr = err
-				if expectedStart, ok := querySessionNextOffset(); ok && expectedStart > offset {
+				if expectedStart, ok := querySessionNextOffset(sessionRes.UploadURL); ok && expectedStart > offset {
 					nextOffset = expectedStart
 					chunkDone = true
 					break
@@ -551,7 +620,7 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 			if chunkResp.StatusCode != http.StatusOK && chunkResp.StatusCode != http.StatusCreated && chunkResp.StatusCode != http.StatusAccepted {
 				lastErr = newProviderHTTPError("onedrive chunk upload", chunkResp, chunkBody)
 				if chunkResp.StatusCode == http.StatusRequestedRangeNotSatisfiable || chunkResp.StatusCode >= 500 || chunkResp.StatusCode == http.StatusTooManyRequests || chunkResp.StatusCode == http.StatusRequestTimeout {
-					if expectedStart, ok := querySessionNextOffset(); ok && expectedStart > offset {
+					if expectedStart, ok := querySessionNextOffset(sessionRes.UploadURL); ok && expectedStart > offset {
 						nextOffset = expectedStart
 						chunkDone = true
 						break
@@ -560,10 +629,14 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 						if wErr := waitChunkRetryAfter(ctx, chunkResp, 0); wErr != nil {
 							return "", wErr
 						}
+						sleptRetryAfter = true
 					}
 					continue
 				}
 				// Erreur 4xx définitive (400/401/403/404/413...) : inutile de réessayer
+				if chunkResp.StatusCode == http.StatusNotFound || chunkResp.StatusCode == http.StatusGone || chunkResp.StatusCode == http.StatusUnauthorized {
+					clearUploadSession(sessKey)
+				}
 				if chunkResp.StatusCode >= 400 && chunkResp.StatusCode < 500 {
 					break
 				}
@@ -603,6 +676,7 @@ func (o *OneDriveProvider) UploadZip(ctx context.Context, name string, srcPath s
 		}
 	}
 
+	clearUploadSession(sessKey)
 	InvalidateCloudIndexCache()
 	if onProgress != nil {
 		onProgress(100)

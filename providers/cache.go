@@ -119,24 +119,7 @@ func SaveCloudIndexCache(providerName string, files []CloudFile, cleaned bool) {
 		Files:     files,
 	}
 	if b, err := json.Marshal(entry); err == nil {
-		if tmpFile, err := os.CreateTemp(filepath.Dir(cachePath), filepath.Base(cachePath)+".tmp.*"); err == nil {
-			tmpPath := tmpFile.Name()
-			if _, wErr := tmpFile.Write(b); wErr == nil {
-				if cErr := tmpFile.Close(); cErr == nil {
-					for attempt := 0; attempt < 5; attempt++ {
-						if rErr := os.Rename(tmpPath, cachePath); rErr == nil {
-							return
-						}
-						if attempt < 4 {
-							time.Sleep(time.Duration(40*(attempt+1)) * time.Millisecond)
-						}
-					}
-				}
-			} else {
-				_ = tmpFile.Close()
-			}
-			_ = os.Remove(tmpPath)
-		}
+		_ = paths.WriteFileAtomic(cachePath, b, 0600)
 	}
 }
 

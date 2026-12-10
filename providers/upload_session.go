@@ -14,22 +14,14 @@ import (
 	"github.com/WilliamBossard/Gens-Horizon/paths"
 )
 
-var (
-	cachedMaxRetriesOnce sync.Once
-	cachedMaxRetriesVal  int
-)
-
 func effectiveMaxRetries() int {
-	cachedMaxRetriesOnce.Do(func() {
-		n := paths.LoadSettings().MaxRetries
-		if n < 1 {
-			n = 3
-		} else if n > 10 {
-			n = 10
-		}
-		cachedMaxRetriesVal = n
-	})
-	return cachedMaxRetriesVal
+	n := paths.LoadSettings().MaxRetries
+	if n < 1 {
+		n = 3
+	} else if n > 10 {
+		n = 10
+	}
+	return n
 }
 
 type uploadSessionEntry struct {
@@ -158,18 +150,5 @@ func writeUploadSessionsLocked(p string, sessions map[string]uploadSessionEntry)
 	if err != nil {
 		return
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d.%d", p, os.Getpid(), time.Now().UnixNano())
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
-	if err != nil {
-		return
-	}
-	_, wErr := f.Write(b)
-	sErr := f.Sync()
-	cErr := f.Close()
-	if wErr == nil && sErr == nil && cErr == nil {
-		if rErr := os.Rename(tmp, p); rErr == nil {
-			return
-		}
-	}
-	_ = os.Remove(tmp)
+	_ = paths.WriteFileAtomic(p, b, 0600)
 }

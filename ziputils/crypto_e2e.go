@@ -2,6 +2,7 @@ package ziputils
 
 import (
 	"bufio"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/pbkdf2"
@@ -13,6 +14,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
+
+	"github.com/WilliamBossard/Gens-Horizon/paths"
 )
 
 const (
@@ -125,7 +129,7 @@ func EncryptStreamE2EWithHash(in io.Reader, dstPath, passphrase string) (string,
 
 	br := bufio.NewReaderSize(in, 256*1024)
 
-	tmpPath := fmt.Sprintf("%s.tmp.%d", dstPath, os.Getpid())
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", dstPath, os.Getpid(), time.Now().UnixNano())
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return "", 0, err
@@ -208,15 +212,26 @@ func EncryptStreamE2EWithHash(in io.Reader, dstPath, passphrase string) (string,
 	if err := out.Close(); err != nil {
 		return "", 0, err
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := paths.RenameWithRetry(tmpPath, dstPath); err != nil {
 		return "", 0, err
 	}
 	committed = true
 	return hex.EncodeToString(hasher.Sum(nil)), cw.n, nil
 }
 
-// DecryptFileE2E déchiffre srcPath (format GHE2E1) vers dstPath en vérifiant l'authenticité de chaque bloc.
+// DecryptFileE2E déchiffre srcPath (format GHE2E1/GHE2E2) vers dstPath en vérifiant l'authenticité de chaque bloc.
 func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
+	return DecryptFileE2EContext(context.Background(), srcPath, dstPath, passphrase)
+}
+
+// DecryptFileE2EContext déchiffre srcPath vers dstPath en respectant l'annulation du contexte.
+func DecryptFileE2EContext(ctx context.Context, srcPath, dstPath, passphrase string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if passphrase == "" {
 		return ErrE2EMismatch
 	}
@@ -258,7 +273,7 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 		return err
 	}
 
-	tmpPath := fmt.Sprintf("%s.tmp.%d", dstPath, os.Getpid())
+	tmpPath := fmt.Sprintf("%s.tmp.%d.%d", dstPath, os.Getpid(), time.Now().UnixNano())
 	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
@@ -280,6 +295,9 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 	ctBuf := make([]byte, maxCt)
 	ptBuf := make([]byte, 0, e2eChunkSize)
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if _, err := io.ReadFull(br, lenBuf[:]); err != nil {
 			return fmt.Errorf("%w: flux tronqué avant la fin", ErrE2EInvalid)
 		}
@@ -318,6 +336,11 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 				return wErr
 			}
 		}
+		// Vérifier qu'aucun octet non authentifié ne traîne après le bloc final
+		var trailing [1]byte
+		if n, tErr := io.ReadFull(br, trailing[:]); n > 0 || (tErr != nil && !errors.Is(tErr, io.EOF)) {
+			return fmt.Errorf("%w: données non authentifiées en fin de flux E2E", ErrE2EInvalid)
+		}
 		break
 	}
 
@@ -330,7 +353,7 @@ func DecryptFileE2E(srcPath, dstPath, passphrase string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := paths.RenameWithRetry(tmpPath, dstPath); err != nil {
 		return err
 	}
 	committed = true

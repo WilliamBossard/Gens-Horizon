@@ -2,6 +2,7 @@ package ziputils
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -116,5 +117,36 @@ func TestEncryptStreamE2ERoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("stream decrypted payload mismatch: got %d, want %d", len(got), len(payload))
+	}
+}
+
+func TestDecryptFileE2ERejectsTrailingBytes(t *testing.T) {
+	tmpDir := t.TempDir()
+	enc := filepath.Join(tmpDir, "trailing.zip.e2e")
+	dec := filepath.Join(tmpDir, "trailing.zip")
+	payload := []byte("hello world E2E payload")
+
+	if err := EncryptStreamE2E(bytes.NewReader(payload), enc, "GH-TRAILING-KEY-1"); err != nil {
+		t.Fatalf("EncryptStreamE2E failed: %v", err)
+	}
+	raw, err := os.ReadFile(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, 0xDE, 0xAD, 0xBE, 0xEF)
+	if err := os.WriteFile(enc, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := DecryptFileE2E(enc, dec, "GH-TRAILING-KEY-1"); err == nil {
+		t.Fatal("expected DecryptFileE2E to reject trailing unauthenticated bytes")
+	}
+}
+
+func TestDecryptFileE2EContextCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := DecryptFileE2EContext(ctx, "nonexistent.enc", "out.zip", "passphrase-long-enough")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got: %v", err)
 	}
 }
