@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hkdf"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -16,6 +17,32 @@ import (
 	"testing"
 )
 
+func resetOrSeedAuthForTest(t *testing.T) {
+	t.Helper()
+	authMu.Lock()
+	machineID = ""
+	salt = nil
+	secretKey = nil
+	if !dpapiAvailable() && !osKeyringAvailable() {
+		machineID = "test-machine-id-headless-ci"
+		salt = []byte("0123456789abcdef")
+		key, err := hkdf.Key(sha256.New, []byte(machineID), salt, "GensHorizon-Token-v2", 32)
+		if err != nil {
+			authMu.Unlock()
+			t.Fatalf("hkdf.Key failed: %v", err)
+		}
+		secretKey = key
+	}
+	authMu.Unlock()
+	t.Cleanup(func() {
+		authMu.Lock()
+		machineID = ""
+		salt = nil
+		secretKey = nil
+		authMu.Unlock()
+	})
+}
+
 func TestEncryptDecryptRoundTrip(t *testing.T) {
 	tmpDir, err := os.MkdirTemp("", "horizon_auth_test_*")
 	if err != nil {
@@ -25,12 +52,7 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 
 	t.Setenv("HORIZON_DATA_DIR", tmpDir)
 
-	// Reset cached globals
-	authMu.Lock()
-	machineID = ""
-	salt = nil
-	secretKey = nil
-	authMu.Unlock()
+	resetOrSeedAuthForTest(t)
 
 	original := `{"access_token":"ya29.test12345","refresh_token":"1//test_refresh","expiry_date":1780000000000}`
 
@@ -81,11 +103,7 @@ func TestGetSecureTokenPlaintextMigration(t *testing.T) {
 	defer os.RemoveAll(tmpDir)
 	t.Setenv("HORIZON_DATA_DIR", tmpDir)
 
-	authMu.Lock()
-	machineID = ""
-	salt = nil
-	secretKey = nil
-	authMu.Unlock()
+	resetOrSeedAuthForTest(t)
 
 	tokenPath := filepath.Join(tmpDir, "token_google.json")
 	plainJSON := `{"access_token":"sample","refresh_token":"sample_ref"}`
@@ -184,11 +202,7 @@ func TestLegacyV1PBKDF2DecryptionAndMigrationToV2(t *testing.T) {
 	tmpDir := t.TempDir()
 	t.Setenv("HORIZON_DATA_DIR", tmpDir)
 
-	authMu.Lock()
-	machineID = ""
-	salt = nil
-	secretKey = nil
-	authMu.Unlock()
+	resetOrSeedAuthForTest(t)
 
 	if _, err := GetSecretKey(); err != nil {
 		t.Fatalf("GetSecretKey failed: %v", err)
@@ -240,11 +254,7 @@ func TestGetSecureTokenReturnsErrTokenCorruptedOnMalformedCiphertext(t *testing.
 	tmpDir := t.TempDir()
 	t.Setenv("HORIZON_DATA_DIR", tmpDir)
 
-	authMu.Lock()
-	machineID = ""
-	salt = nil
-	secretKey = nil
-	authMu.Unlock()
+	resetOrSeedAuthForTest(t)
 
 	authDir := filepath.Join(tmpDir, "auth")
 	if err := os.MkdirAll(authDir, 0700); err != nil {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 )
 
 type stubDeleteProvider struct {
+	mu         sync.Mutex
 	deletedIDs []string
 	errByID    map[string]error
 }
@@ -36,7 +38,9 @@ func (s *stubDeleteProvider) UploadJSON(context.Context, string, any, string) (s
 	return "", nil
 }
 func (s *stubDeleteProvider) DeleteFile(_ context.Context, fileID string) error {
+	s.mu.Lock()
 	s.deletedIDs = append(s.deletedIDs, fileID)
+	s.mu.Unlock()
 	if err, ok := s.errByID[fileID]; ok {
 		return err
 	}
