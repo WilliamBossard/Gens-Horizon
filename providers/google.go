@@ -24,7 +24,7 @@ import (
 )
 
 type GoogleProvider struct {
-	tokenData auth.TokenData
+	tokenData   auth.TokenData
 	creds       config.ProviderConfig
 	tokenPath   string
 	client      *http.Client
@@ -560,7 +560,7 @@ func (g *GoogleProvider) UploadZip(ctx context.Context, name string, srcPath str
 			}
 			sleptRetryAfter = false
 			if attempt > 0 {
-					if serverOffset, completedBody, qErr := queryGoogleUploadOffset(ctx, uploadClient, uploadURL, fileSize); qErr == nil {
+				if serverOffset, completedBody, qErr := queryGoogleUploadOffset(ctx, uploadClient, uploadURL, fileSize); qErr == nil {
 					if completedBody != nil {
 						var res struct {
 							ID string `json:"id"`

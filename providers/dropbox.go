@@ -23,7 +23,7 @@ import (
 )
 
 type DropboxProvider struct {
-	tokenData auth.TokenData
+	tokenData   auth.TokenData
 	creds       config.ProviderConfig
 	tokenPath   string
 	client      *http.Client
