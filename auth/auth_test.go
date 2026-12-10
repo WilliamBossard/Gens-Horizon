@@ -229,6 +229,9 @@ func TestLegacyV1PBKDF2DecryptionAndMigrationToV2(t *testing.T) {
 		hex.EncodeToString(sealed[:len(sealed)-tagSize])
 
 	tokenPath := filepath.Join(tmpDir, "auth", "token_google.json")
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0700); err != nil {
+		t.Fatalf("MkdirAll failed: %v", err)
+	}
 	if err := os.WriteFile(tokenPath, []byte(v1Ciphertext), 0600); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
