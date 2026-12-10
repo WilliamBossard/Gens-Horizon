@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -17,6 +18,9 @@ func TestSaveE2EPassphraseEnforcesMinLength12(t *testing.T) {
 		t.Skip("OS keyring/DPAPI unavailable on headless runner")
 	}
 	if err := SaveE2EPassphrase("strong-passphrase-1234"); err != nil {
+		if strings.Contains(err.Error(), "aucun trousseau OS fonctionnel") {
+			t.Skipf("OS keyring locked/unavailable on CI runner: %v", err)
+		}
 		t.Fatalf("expected valid 12+ char passphrase to succeed, got: %v", err)
 	}
 }
