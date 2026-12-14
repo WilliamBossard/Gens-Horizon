@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Nom de la version (ex: v1.4.2)'
+        description: 'Nom de la version (ex: v1.4.4)'
         required: true
-        default: 'v1.4.2'
+        default: 'v1.4.4'
 
 permissions:
   contents: write
