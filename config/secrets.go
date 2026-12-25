@@ -8,5 +8,5 @@ var (
 	DropboxClientID     = ""
 	DropboxClientSecret = ""
 	OneDriveClientID    = ""
-	AppVersion          = "1.4.4"
+	AppVersion          = "1.4.5"
 )
