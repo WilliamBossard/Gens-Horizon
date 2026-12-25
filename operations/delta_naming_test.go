@@ -21,3 +21,30 @@ func TestMatchDeltaForInstance_NoPrefixCollision(t *testing.T) {
 		t.Fatalf("expected invalid delta filename without numeric timestamp to fail")
 	}
 }
+
+func TestMatchDeltaForInstance_WithSeqSuffix(t *testing.T) {
+	// Format récent "<slug>_<unixMilli>_<seq>" : le seq ne doit pas être pris pour l'horodatage.
+	// Bug history : sync utilisait MatchDeltaForInstance et ignorait ces deltas (répondait
+	// "UP_TO_DATE" alors que le Cloud était plus récent).
+	ts, ok := MatchDeltaForInstance("GensHorizon_Delta_GensBien_1798208682338_1.zip", "GensBien")
+	if !ok || ts != 1798208682338 {
+		t.Fatalf("expected match for GensBien with ts=1798208682338, got ok=%v ts=%d", ok, ts)
+	}
+
+	// Le delta appartient à "GensBien", pas au slug mal parsé "<slug>_<unixMilli>".
+	if _, ok := MatchDeltaForInstance("GensHorizon_Delta_GensBien_1798208682338_1.zip", "GensBien_1798208682338"); ok {
+		t.Fatalf("unexpected match: seq delta must not match the misparsed slug")
+	}
+
+	// Seq multi-chiffres + slug contenant des underscores.
+	ts2, ok2 := MatchDeltaForInstance("GensHorizon_Delta_my_pack_1798208682338_42.zip", "my_pack")
+	if !ok2 || ts2 != 1798208682338 {
+		t.Fatalf("expected match for my_pack with ts=1798208682338, got ok=%v ts=%d", ok2, ts2)
+	}
+
+	// Format historique "<slug>_<unixMilli>" toujours supporté.
+	ts3, ok3 := MatchDeltaForInstance("GensHorizon_Delta_GensBien_1796584152579.zip", "GensBien")
+	if !ok3 || ts3 != 1796584152579 {
+		t.Fatalf("expected legacy match for GensBien with ts=1796584152579, got ok=%v ts=%d", ok3, ts3)
+	}
+}
